@@ -12,12 +12,14 @@
 #
 #  Normally launched by bootstrap.ps1; can be run directly for testing:
 #    pwsh -File Invoke-Setup.ps1 -DryRun
+#    pwsh -File Invoke-Setup.ps1 -Only Backup      # run a single enabled phase
 # ============================================================================
 [CmdletBinding()]
 param(
     [switch]$DryRun,
     [switch]$Resume,
-    [switch]$Yes
+    [switch]$Yes,
+    [string[]]$Only
 )
 
 $ErrorActionPreference = 'Stop'
@@ -55,6 +57,18 @@ $registry = [ordered]@{
 
 # --- Which phases are enabled + not yet complete ---------------------------
 $enabled = @($setup.PhaseOrder | Where-Object { $setup.Phases[$_] -eq $true -and $registry.Contains($_) })
+
+# -Only narrows the run to specific enabled phases, e.g. -Only Backup.
+if ($Only -and $Only.Count -gt 0) {
+    $requested = @($Only | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    $dropped   = @($requested | Where-Object { $enabled -notcontains $_ })
+    $enabled   = @($enabled | Where-Object { $requested -contains $_ })
+    foreach ($d in $dropped) {
+        Write-Log -Level WARN -Message "-Only: '$d' is not an enabled phase; ignored."
+    }
+    Write-Log -Level INFO -Message "-Only filter: $($enabled -join ', ')"
+}
+
 if ($enabled.Count -eq 0) {
     Write-Log -Level WARN -Message 'No phases enabled in setup.psd1. Nothing to do.'
     Stop-Log; exit 0

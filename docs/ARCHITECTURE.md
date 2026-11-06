@@ -138,7 +138,7 @@ PowerShell data files are the declarative source of truth for a run:
 
 | File | Consumed by | Contents |
 |------|-------------|----------|
-| `setup.psd1` | Orchestrator + Backup phase | `Phases` toggles, `PhaseOrder`, `MinLogLevel`, `Backup.LocalPath`/Remote |
+| `setup.psd1` | Orchestrator + Backup phase | `Phases` toggles, `PhaseOrder`, `MinLogLevel`, `Backup.LocalPath`/`Remote`/`Sources` |
 | `apps.psd1` | Phase.Apps | winget IDs by category (string or `@{Id;Args}`) |
 | `settings.psd1` | Phase.WinSettings | Human-friendly OS settings (`$null` = leave untouched) |
 | `debloat.psd1` | Phase.Debloat | AppX name patterns to remove + deprovision |
@@ -176,6 +176,8 @@ Invoke-Setup.ps1
 - **Resumable**: `state.json` survives crashes/reboots; `Request-Reboot`
   registers a logon task that relaunches with `-Resume`.
 - **Dry-run**: `-DryRun` previews every action end-to-end with no writes.
+- **Phase filter**: `-Only <Name>` narrows a run to specific enabled phases
+  (e.g. `-Only Backup` for a backup pass without touching other phases).
 - **Scope note**: v2 is currently a *personal* provisioner (dev environment,
   school account isolation, RPi4 backup target) rather than the general-purpose
   tool described by the v1 docs. Convergence between the two generations is an
@@ -185,6 +187,7 @@ Invoke-Setup.ps1
 
 ```powershell
 setup-v2.bat                  # elevated entry (forwards args)
+setup-v2.bat -Only Backup     # run a single enabled phase
 pwsh -File Invoke-Setup.ps1 -DryRun   # preview only, no changes
 ```
 

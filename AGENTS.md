@@ -30,6 +30,7 @@ pwsh -File test_suite.ps1          # validation suite (run before reinstall)
 # v2 path
 setup-v2.bat                       # elevated; real run (prompts once)
 setup-v2.bat -DryRun               # or: preview only, auto-confirms, no writes
+setup-v2.bat -Only Backup          # run a single enabled phase only
 pwsh -File Invoke-Setup.ps1 -DryRun
 
 # Syntax-check everything (test_suite already does this recursively)

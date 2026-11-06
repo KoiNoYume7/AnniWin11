@@ -147,7 +147,7 @@ AnniWin11/
     Phase.Debloat.ps1          (v2) Remove listed AppX packages + deprovision
     Phase.DevEnv.ps1           (v2) git/SSH/VS Code/runtimes/Terminal/pwsh profile
     Phase.Accounts.ps1         (v2) Optional local account provisioning
-    Phase.Backup.ps1           (v2) Export configured state (winget, manifests, registry)
+    Phase.Backup.ps1           (v2) State export + tar.gz push to SSH remote (Backup.Remote/Sources)
   profile/
     setup.psd1                 (v2) Top-level manifest: phase toggles/order, log level
     apps.psd1                  (v2) winget package list by category

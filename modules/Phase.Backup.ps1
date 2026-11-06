@@ -1,25 +1,106 @@
 # ============================================================================
-#  Phase.Backup.ps1  --  export the configured state (forward-only)
+#  Phase.Backup.ps1  --  export configured state + push archives to remote
 #
-#  Captures the machine's current good state so it can be reviewed or restored
-#  later. Writes to Backup.LocalPath. Pushing to the RPi4 over Tailscale is a
-#  future config toggle (Backup.Remote) -- not implemented against the server
-#  yet, so it only warns when enabled.
+#  Two jobs:
+#    a) Local state export (winget list, profile manifests, registry snaps)
+#       -> Backup.LocalPath\backup-<stamp>\
+#    b) Remote archive push over SSH when Backup.Remote.Enabled: the state
+#       export plus every entry in Backup.Sources is streamed as tar.gz to
+#       <User>@<Host>:<Path>/ .
+#
+#  Streaming goes through cmd.exe ("tar -czf - | ssh cat > file") because
+#  PowerShell pipelines can corrupt binary stdout. Path lists are written
+#  UTF-8 *without* BOM so GNU tar -T parses the first entry correctly.
+#  Source archives keep .git (local history survives) and drop directories
+#  matched by Exclude at ANY depth (*.bak, node_modules, build outputs).
 # ============================================================================
 
 function Get-BackupPlan {
     param([Parameter(Mandatory)]$Manifest)
+    $b = $Manifest.Backup
     $items = @(
-        "export winget app list"
-        "copy profile/*.psd1 (declarative source of truth)"
-        "export Explorer/theme registry keys"
-        "target: $($Manifest.Backup.LocalPath)"
+        "export winget app list + profile/*.psd1 + registry snapshots"
+        "local target : $($b.LocalPath)"
     )
-    if ($Manifest.Backup.Remote.Enabled) {
-        $items += "remote push to $($Manifest.Backup.Remote.Host) (NOT yet implemented)"
+    if ($b.Remote.Enabled) {
+        $r = $b.Remote
+        $items += "remote target: $($r.User)@$($r.Host):$($r.Path)/  (tar.gz over SSH)"
+        $items += 'push state export archive to remote'
+        foreach ($s in @($b.Sources) | Where-Object { $_ -and $_.Path }) {
+            $items += "archive source $($s.Path) -> remote (excl: $($s.Exclude -join ', '))"
+        }
     }
-    return @{ Title = 'Backup :: snapshot configured state'; Items = $items; Risk = $false }
+    elseif (@($b.Sources | Where-Object { $_ -and $_.Path }).Count -gt 0) {
+        $items += 'NOTE: Backup.Sources is set but Remote.Enabled=$false -- sources skipped'
+    }
+    return @{ Title = 'Backup :: state export + remote archive'; Items = $items; Risk = $false }
 }
+
+# --- internal helpers --------------------------------------------------------
+
+function Test-BackupExcluded {
+    # A path is excluded when ANY relative segment matches a pattern, so
+    # 'node_modules' kills node_modules anywhere in the tree and '*.bak'
+    # kills AnniAudio.bak directories at any depth.
+    param([string]$RelativePath, [string[]]$Exclude)
+    foreach ($seg in ($RelativePath -split '[\\/]')) {
+        foreach ($pat in $Exclude) {
+            if ($seg -like $pat) { return $true }
+        }
+    }
+    return $false
+}
+
+function Get-BackupSourceFiles {
+    param([string]$Root, [string[]]$Exclude)
+    $files = New-Object System.Collections.Generic.List[object]
+    Get-ChildItem -LiteralPath $Root -Recurse -File -Force -ErrorAction SilentlyContinue |
+        ForEach-Object {
+            $rel = $_.FullName.Substring($Root.Length).TrimStart('\', '/')
+            if (-not (Test-BackupExcluded -RelativePath $rel -Exclude $Exclude)) {
+                $files.Add(@{ Rel = ($rel -replace '\\', '/'); Length = $_.Length })
+            }
+        }
+    return $files
+}
+
+function New-BackupFileList {
+    # BOM-free UTF-8 -- a BOM makes GNU tar -T misread the first entry.
+    param([object[]]$Files, [string]$ListPath)
+    $paths = $Files | ForEach-Object { $_.Rel }
+    [System.IO.File]::WriteAllLines($ListPath, [string[]]$paths, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Invoke-BackupRemotePreflight {
+    param($Remote)
+    if (-not ($Remote.User -and $Remote.Host -and $Remote.Path)) {
+        throw 'Backup.Remote is enabled but User/Host/Path is incomplete -- check profile/setup.psd1.'
+    }
+    $spec = "$($Remote.User)@$($Remote.Host)"
+    if (-not (Test-NetConnection -ComputerName $Remote.Host -Port 22 -InformationLevel Quiet -WarningAction SilentlyContinue)) {
+        throw "$($Remote.Host):22 unreachable -- is Tailscale up?"
+    }
+    Write-Log -Level OK -Message "$($Remote.Host):22 reachable"
+    & ssh $spec "mkdir -p '$($Remote.Path)' && df -h '$($Remote.Path)' | tail -1"
+    if ($LASTEXITCODE -ne 0) { throw "SSH preflight failed for $spec (exit $LASTEXITCODE)" }
+    return $spec
+}
+
+function Invoke-TarSshPush {
+    param(
+        [string]$Spec,
+        [string]$RemoteFile,
+        [string]$TarArgs
+    )
+    # cmd.exe pipeline, not PowerShell -- PS pipelines can corrupt binary data.
+    $cmdLine = "tar $TarArgs | ssh $Spec `"cat > '$RemoteFile'`""
+    Write-Log -Level STEP -Message "pushing -> $Spec`:$RemoteFile"
+    & cmd.exe /c $cmdLine
+    if ($LASTEXITCODE -ne 0) { throw "tar|ssh push failed (exit $LASTEXITCODE)" }
+    & ssh $Spec "ls -lh '$RemoteFile'"
+}
+
+# --- phase entry point ---------------------------------------------------------
 
 function Invoke-BackupPhase {
     param(
@@ -27,57 +108,126 @@ function Invoke-BackupPhase {
         [switch]$DryRun
     )
     $repoRoot = Split-Path -Parent $PSScriptRoot
-    $base     = $Manifest.Backup.LocalPath
+    $b        = $Manifest.Backup
     $stamp    = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $dest     = Join-Path $base "backup-$stamp"
+    $dest     = Join-Path $b.LocalPath "backup-$stamp"
 
     if ($DryRun) {
         Write-Log -Level WARN -Message "[dry-run] would export state to $dest"
-        if ($Manifest.Backup.Remote.Enabled) {
-            Write-Log -Level WARN -Message '[dry-run] remote push is not implemented yet.'
+        if ($b.Remote.Enabled) {
+            $r = $b.Remote
+            Write-Log -Level WARN -Message "[dry-run] would push archives to $($r.User)@$($r.Host):$($r.Path)/"
+            foreach ($s in @($b.Sources) | Where-Object { $_ -and $_.Path }) {
+                if (Test-Path -LiteralPath $s.Path) {
+                    $files = Get-BackupSourceFiles -Root $s.Path -Exclude ([string[]]$s.Exclude)
+                    $bytes = ($files | Measure-Object -Property Length -Sum).Sum
+                    Write-Log -Level WARN -Message ("[dry-run]   {0}: {1:n0} files, ~{2:n1} GB" -f $s.Path, $files.Count, ($bytes / 1GB))
+                } else {
+                    Write-Log -Level WARN -Message "[dry-run]   $($s.Path): NOT FOUND (skipped at run time)"
+                }
+            }
         }
         return
     }
 
-    New-Item -ItemType Directory -Path $dest -Force | Out-Null
-    New-Item -ItemType Directory -Path (Join-Path $dest 'profile') -Force | Out-Null
-    New-Item -ItemType Directory -Path (Join-Path $dest 'reg') -Force | Out-Null
-
-    # 1. winget app export
+    # --- 1. local state export (warn + continue if LocalPath unavailable) ------
+    $localOk = $false
     try {
-        & winget export --output (Join-Path $dest 'apps.json') --accept-source-agreements | Out-Null
-        Write-Log -Level OK -Message 'winget app list exported.'
+        New-Item -ItemType Directory -Path $dest -Force | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $dest 'profile') -Force | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $dest 'reg') -Force | Out-Null
+
+        try {
+            & winget export --output (Join-Path $dest 'apps.json') --accept-source-agreements | Out-Null
+            Write-Log -Level OK -Message 'winget app list exported.'
+        } catch {
+            Write-Log -Level WARN -Message "winget export failed: $($_.Exception.Message)"
+        }
+
+        Copy-Item -Path (Join-Path $repoRoot 'profile\*.psd1') -Destination (Join-Path $dest 'profile') -Force
+        Write-Log -Level OK -Message 'profile manifests copied.'
+
+        $regKeys = @{
+            'explorer-advanced.reg' = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+            'personalize.reg'       = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+            'search.reg'            = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Search'
+        }
+        foreach ($file in $regKeys.Keys) {
+            & reg.exe export $regKeys[$file] (Join-Path $dest "reg\$file") /y *> $null
+        }
+        Write-Log -Level OK -Message 'registry keys exported.'
+
+        [PSCustomObject]@{
+            createdAt = (Get-Date).ToString('o')
+            machine   = $env:COMPUTERNAME
+            user      = $env:USERNAME
+            contents  = @('apps.json', 'profile/*.psd1', 'reg/*.reg')
+        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $dest 'manifest.json') -Encoding UTF8
+
+        Write-Log -Level OK -Message "State export written to $dest"
+        $localOk = $true
     } catch {
-        Write-Log -Level WARN -Message "winget export failed: $($_.Exception.Message)"
+        Write-Log -Level WARN -Message "Local export to $($b.LocalPath) failed: $($_.Exception.Message) -- continuing."
     }
 
-    # 2. declarative manifests (the real source of truth)
-    Copy-Item -Path (Join-Path $repoRoot 'profile\*.psd1') -Destination (Join-Path $dest 'profile') -Force
-    Write-Log -Level OK -Message 'profile manifests copied.'
+    # --- 2. remote archive push ------------------------------------------------
+    if (-not $b.Remote.Enabled) { return }
 
-    # 3. registry snapshots
-    $regKeys = @{
-        'explorer-advanced.reg' = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
-        'personalize.reg'       = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
-        'search.reg'            = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Search'
+    $r    = $b.Remote
+    $spec = Invoke-BackupRemotePreflight -Remote $r   # throws on failure
+
+    $pushes = @()
+
+    # 2a. the state export itself, when it was written
+    if ($localOk) {
+        $pushes += @{
+            RemoteFile = "$($r.Path)/state-export-$stamp.tar.gz"
+            TarArgs    = "-czf - -C `"$($b.LocalPath)`" `"backup-$stamp`""
+            Label      = 'state export'
+        }
     }
-    foreach ($file in $regKeys.Keys) {
-        & reg.exe export $regKeys[$file] (Join-Path $dest "reg\$file") /y *> $null
+
+    # 2b. configured sources
+    $listPaths = @{}
+    foreach ($s in @($b.Sources) | Where-Object { $_ -and $_.Path }) {
+        if (-not (Test-Path -LiteralPath $s.Path)) {
+            Write-Log -Level WARN -Message "source not found, skipping: $($s.Path)"
+            continue
+        }
+        $leaf     = ((Split-Path $s.Path -Leaf) -replace '[^\w.-]', '_').ToLower()
+        $files    = Get-BackupSourceFiles -Root $s.Path -Exclude ([string[]]$s.Exclude)
+        $bytes    = ($files | Measure-Object -Property Length -Sum).Sum
+        $listPath = Join-Path $env:TEMP "anni-backup-$leaf-$stamp.txt"
+        New-BackupFileList -Files $files -ListPath $listPath
+        $listPaths[$leaf] = $listPath
+        Write-Log -Level INFO -Message ("{0}: {1:n0} files, ~{2:n1} GB queued" -f $s.Path, $files.Count, ($bytes / 1GB))
+        $pushes += @{
+            RemoteFile = "$($r.Path)/$leaf-$stamp.tar.gz"
+            TarArgs    = "-czf - -C `"$($s.Path)`" -T `"$listPath`""
+            Label      = $s.Path
+        }
     }
-    Write-Log -Level OK -Message 'registry keys exported.'
 
-    # 4. manifest of this backup
-    [PSCustomObject]@{
-        createdAt = (Get-Date).ToString('o')
-        machine   = $env:COMPUTERNAME
-        user      = $env:USERNAME
-        contents  = @('apps.json', 'profile/*.psd1', 'reg/*.reg')
-    } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $dest 'manifest.json') -Encoding UTF8
+    $ok = 0
+    try {
+        foreach ($p in $pushes) {
+            try {
+                Invoke-TarSshPush -Spec $spec -RemoteFile $p.RemoteFile -TarArgs $p.TarArgs
+                $ok++
+            } catch {
+                Write-Log -Level WARN -Message "push failed for $($p.Label): $($_.Exception.Message)"
+            }
+        }
+    } finally {
+        foreach ($lp in $listPaths.Values) {
+            Remove-Item -LiteralPath $lp -Force -ErrorAction SilentlyContinue
+        }
+    }
 
-    Write-Log -Level OK -Message "Backup written to $dest"
-
-    # 5. remote (future)
-    if ($Manifest.Backup.Remote.Enabled) {
-        Write-Log -Level WARN -Message "Remote push to RPi4 over Tailscale is not implemented yet; backup kept locally at $dest."
+    if ($pushes.Count -gt 0 -and $ok -eq 0) {
+        throw 'Remote backup enabled but every push failed.'
+    }
+    if ($pushes.Count -gt 0) {
+        Write-Log -Level OK -Message "Remote backup complete ($ok/$($pushes.Count) archives): $spec`:$($r.Path)/"
     }
 }

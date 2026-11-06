@@ -14,7 +14,8 @@
 param(
     [switch]$DryRun,
     [switch]$Resume,
-    [switch]$Yes
+    [switch]$Yes,
+    [string[]]$Only
 )
 
 $ErrorActionPreference = 'Stop'
@@ -93,6 +94,7 @@ $fwd = @('-NoProfile','-ExecutionPolicy','Bypass','-File', $orchestrator)
 if ($DryRun) { $fwd += '-DryRun' }
 if ($Resume) { $fwd += '-Resume' }
 if ($Yes)    { $fwd += '-Yes' }
+if ($Only -and $Only.Count -gt 0) { $fwd += '-Only'; $fwd += $Only }
 
 Write-Section 'Handing off to orchestrator (pwsh 7)'
 Stop-Log   # child process starts its own transcript
