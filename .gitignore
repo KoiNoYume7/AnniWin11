@@ -1,8 +1,13 @@
 # Auto-generated config files (user-specific, not committed)
 config/*.json
 
+# Generated machine config + local verification marker (v0.9.0 layer)
+config/machine.psd1
+config/.verify-marker.json
+
 # Keep example configs committed
 !config/*_example.jsonc
+!config/*_example.psd1
 
 # Local installers (large binaries, user-provided)
 config/installers/

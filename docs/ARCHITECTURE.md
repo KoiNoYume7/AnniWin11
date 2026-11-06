@@ -191,6 +191,39 @@ setup-v2.bat -Only Backup     # run a single enabled phase
 pwsh -File Invoke-Setup.ps1 -DryRun   # preview only, no changes
 ```
 
+### v0.9.0 Convergence layer (in development)
+
+The converged product is built around one generated artifact:
+**`config/machine.psd1`** — the unified machine config (generated locally,
+gitignored; `config/machine_example.psd1` is the shipped template). It
+absorbs what used to live in v1 `config/*.json` and v2 `profile/*.psd1`:
+apps by free-form `Categories` + `Ignore`, `ConfigPaths`, `Settings`,
+`Accounts`, `DevEnv`, `Backup` (local + SSH remote), `Sources`/`Debloat`/
+`Wipe`, and `Script` options.
+
+Two libs implement it (dot-sourced, PS 5.1 + 7 safe):
+
+| File | Role |
+|------|------|
+| `lib/MachineConfig.ps1` | Schema skeleton, load/save (psd1 serializer), canonical hashing, per-section hashes, tier map |
+| `lib/Verify.ps1` | The verification interlock: embedded hash integrity, local marker, tier-aware drift, `Test-FastModeAllowed` gate |
+
+**Verification model** (safety interlock for the unattended pipeline):
+
+- `Verified.Hash` = SHA256 of the canonical config body — embedded in the
+  file so it travels into backups and onto fresh machines. ANY hand edit
+  invalidates it.
+- `config/.verify-marker.json` = local marker recording "reviewed on this
+  machine" — the second factor. Not committed.
+- **Tiers**: `Sources`/`Debloat`/`Wipe` = L3 strict · `Settings`/`Accounts`/
+  `DevEnv`/`Backup`/`Script` = L2 · `Apps`/`ConfigPaths` = L1.
+- Drift is file drift (sections changed since verify). Environment drift
+  (new apps on the machine) is the generator/rescan layer, planned later.
+
+`tools/ConvertTo-MachineConfig.ps1` bridges the legacy files into
+`machine.psd1`. `tests/Test-MachineConfig.ps1` is the test bed
+(hash determinism, edit→unverify, drift tiers, marker gate).
+
 ---
 
 ## Two-Phase App Lifecycle

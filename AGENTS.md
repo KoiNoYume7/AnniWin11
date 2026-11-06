@@ -50,6 +50,12 @@ SHA256 integrity.
   gitignored. JSONC comments are allowed in examples only.
 - **v2 manifests**: `profile/*.psd1` ARE committed — they are the declarative
   source of truth (Phase.Backup snapshots them into each backup).
+- **v0.9.0 convergence**: `config/machine.psd1` is the generated unified
+  config (gitignored; `config/machine_example.psd1` is the template).
+  `lib/MachineConfig.ps1` (schema+hash) and `lib/Verify.ps1` (interlock)
+  implement it; `tools/ConvertTo-MachineConfig.ps1` bridges legacy files;
+  `tests/Test-MachineConfig.ps1` is its test bed. Never hand-edit a
+  generated machine.psd1 — it invalidates the verification hash.
 - **Phase contract**: `Get-<Name>Plan -Manifest` returns
   `@{ Title; Items[]; Risk }`; `Invoke-<Name>Phase -Manifest [-DryRun]` throws
   on hard failure. Every phase must be idempotent and honor `-DryRun`.
