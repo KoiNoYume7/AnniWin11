@@ -58,14 +58,17 @@ Write-Host ''
 Write-Host 'Adding key to authorized_keys (SSH password will be asked once)...' -ForegroundColor Cyan
 
 # Text payload via PowerShell stdin is safe; corruption risk is binary stdout.
-# sort -u normalizes the file: no trailing-newline edge cases, no dup lines.
+# Stage to a .new file then sort-merge: appending directly can weld the key
+# onto a line without a trailing newline (dead line, key never works).
 $pubText = (Get-Content -LiteralPath $pub -Raw).Trim()
-$pubText | & ssh $Spec "umask 077; mkdir -p ~/.ssh; cat >> ~/.ssh/authorized_keys; sort -u ~/.ssh/authorized_keys -o ~/.ssh/authorized_keys"
+$pubText | & ssh $Spec "umask 077; mkdir -p ~/.ssh; touch ~/.ssh/authorized_keys; cat > ~/.ssh/ak.anni-new; sort -u ~/.ssh/authorized_keys ~/.ssh/ak.anni-new > ~/.ssh/ak.merged && mv ~/.ssh/ak.merged ~/.ssh/authorized_keys && rm -f ~/.ssh/ak.anni-new; chmod 600 ~/.ssh/authorized_keys"
 if ($LASTEXITCODE -ne 0) { throw "key deploy failed (ssh exit $LASTEXITCODE)" }
 
 Write-Host ''
 Write-Host 'Verifying BatchMode auth...' -ForegroundColor Cyan
-& ssh -i $KeyPath -o BatchMode=yes -o ConnectTimeout=8 $Spec "echo anni-key-ok" *> $null
+# IdentitiesOnly pins THE configured key -- without it an agent-held key can
+# mask a failed deploy and report a false OK.
+& ssh -i $KeyPath -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=8 $Spec "echo anni-key-ok" *> $null
 if ($LASTEXITCODE -ne 0) {
     throw "Deployed but auth still fails. Check the key matches ~/.ssh/authorized_keys on $Spec."
 }

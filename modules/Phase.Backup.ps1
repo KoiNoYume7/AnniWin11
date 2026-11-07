@@ -81,7 +81,11 @@ function Get-BackupSshBase {
     $opts = @()
     if ($Remote.KeyPath) {
         $kp = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath("$($Remote.KeyPath)")
-        if (Test-Path -LiteralPath $kp) { $opts += @('-i', $kp) }
+        if (Test-Path -LiteralPath $kp) {
+            # IdentitiesOnly pins THE configured key; an agent-held key must
+            # not silently substitute and mask a broken deploy.
+            $opts += @('-i', $kp, '-o', 'IdentitiesOnly=yes')
+        }
         else { Write-Log -Level WARN -Message "Backup.Remote.KeyPath not on disk: $kp" }
     }
     $sock = Join-Path $env:TEMP "anni-ssh-mux-$($Remote.Host)-22"
