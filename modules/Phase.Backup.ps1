@@ -67,9 +67,11 @@ function Get-BackupSourceFiles {
 
 function New-BackupFileList {
     # BOM-free UTF-8 -- a BOM makes GNU tar -T misread the first entry.
+    # LF-only newlines: WriteAllLines emits CRLF on Windows and tar -T would
+    # treat the literal \r as part of every filename ("file\r: Cannot stat").
     param([object[]]$Files, [string]$ListPath)
     $paths = $Files | ForEach-Object { $_.Rel }
-    [System.IO.File]::WriteAllLines($ListPath, [string[]]$paths, (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText($ListPath, (($paths -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
 }
 
 function Get-BackupSshBase {
@@ -96,8 +98,8 @@ function Get-BackupSshBase {
 
 function ConvertTo-CmdArgs {
     # Quote each arg for embedding inside a cmd.exe /c line.
-    param([string[]]$Args)
-    ($Args | ForEach-Object { '"' + ($_ -replace '"', '""') + '"' }) -join ' '
+    param([string[]]$ArgList)
+    ($ArgList | ForEach-Object { '"' + ($_ -replace '"', '""') + '"' }) -join ' '
 }
 
 function Invoke-BackupRemotePreflight {
@@ -123,8 +125,11 @@ function Invoke-BackupRemotePreflight {
         Write-Log -Level WARN -Message 'SSH key auth failed -- password-capable remotes will prompt per call; pubkey-only remotes need tools/Deploy-BackupKey.ps1'
     }
 
-    & ssh @base $spec "mkdir -p '$($Remote.Path)' && df -h '$($Remote.Path)' | tail -1"
+    # Capture the remote output: unassigned native stdout would pollute the
+    # function's return value (callers would get an array, not the hashtable).
+    $df = & ssh @base $spec "mkdir -p '$($Remote.Path)' && df -h '$($Remote.Path)' | tail -1"
     if ($LASTEXITCODE -ne 0) { throw "SSH preflight failed for $spec (exit $LASTEXITCODE)" }
+    if ($df) { Write-Log -Level INFO -Message "remote df: $(@($df)[-1].ToString().Trim())" }
     return @{ Spec = $spec; SshArgs = $base }
 }
 
