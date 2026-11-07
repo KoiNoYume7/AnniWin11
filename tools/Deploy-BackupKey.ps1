@@ -54,10 +54,23 @@ if (-not (Test-Path -LiteralPath $pub)) { throw "Public key not found: $pub" }
 
 # --- passphrase probe ---------------------------------------------------------
 # An encrypted private key is useless for unattended runs: without an unlocked
-# agent there is nobody to answer the prompt. When the chosen key is protected
-# (or missing), fall back to a dedicated unencrypted backup key pair.
-$probe = '' | & ssh-keygen -yf $KeyPath 2>&1
-if (-not ($probe -match 'ssh-')) {
+# agent there is nobody to answer the prompt. We detect it by parsing the
+# OpenSSH private-key header (magic "openssh-key-v1\0" + uint32-BE ciphername;
+# 'none' = unencrypted) -- ssh-keygen -y reads /dev/tty and would hang or
+# prompt at the wrong moment.
+function Test-SshKeyUnusable {
+    param([string]$Path)
+    try {
+        $lines = Get-Content -LiteralPath $Path -ErrorAction Stop |
+                 Where-Object { $_ -notmatch '-----' -and $_.Trim() }
+        $blob  = [Convert]::FromBase64String(($lines -join ''))
+        if ([Text.Encoding]::ASCII.GetString($blob, 0, 14) -ne 'openssh-key-v1') { return $true }
+        $clen = [System.Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($blob, 15))
+        return ([Text.Encoding]::ASCII.GetString($blob, 19, $clen) -ne 'none')
+    } catch { return $true }
+}
+
+if (-not (Test-Path -LiteralPath $KeyPath) -or (Test-SshKeyUnusable -Path $KeyPath)) {
     Write-Host "Key is passphrase-protected or unreadable -- cannot serve unattended runs." -ForegroundColor Yellow
     $KeyPath = Join-Path "$env:USERPROFILE\.ssh" 'anni_backup_ed25519'
     $pub     = "$KeyPath.pub"
