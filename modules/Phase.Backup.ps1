@@ -132,6 +132,25 @@ function ConvertTo-CmdArgs {
     ($ArgList | ForEach-Object { '"' + ($_ -replace '"', '""') + '"' }) -join ' '
 }
 
+function Write-StatusLine {
+    # In-place console status update for ongoing operations. Deliberately
+    # bypasses the transcript ([Console]::Write isn't captured): the screen
+    # gets a live line, the log file keeps only permanent Write-Log events.
+    param([string]$Text)
+    try {
+        if ([Console]::IsOutputRedirected) { Write-Host $Text; return }
+        $w = [Console]::WindowWidth
+        [Console]::Write("`r{0}{1}" -f $Text, (' ' * [Math]::Max(0, ($w - $Text.Length - 1))))
+    } catch { }   # cosmetics must never break a push
+}
+
+function Clear-StatusLine {
+    try {
+        if ([Console]::IsOutputRedirected) { return }
+        [Console]::Write("`r{0}`r" -f (' ' * ([Console]::WindowWidth - 1)))
+    } catch { }
+}
+
 function Invoke-SshCommand {
     # ssh call with a HARD timeout. ConnectTimeout only covers the TCP
     # handshake and ServerAlive* only applies once the SSH session is up --
@@ -223,6 +242,8 @@ function Invoke-TarSshPush {
     $lastSize   = -1L
     $lastGrowth = Get-Date
     $started    = Get-Date
+    $maxStall   = 0
+    Write-StatusLine ("  {0}  |  connecting + streaming..." -f $Label)
     while (-not $proc.HasExited) {
         Start-Sleep -Seconds $pollSec
         $now = Get-Date
@@ -232,28 +253,40 @@ function Invoke-TarSshPush {
         if ("$sz" -match '^\d+$') {
             $bytes = [long]"$sz"
             if ($bytes -gt $lastSize) {
-                $gap    = [Math]::Max(($now - $lastGrowth).TotalSeconds, 1)
-                $rate   = ($bytes - [Math]::Max($lastSize, 0)) / $gap / 1MB
+                if ($maxStall -ge 60) {
+                    Clear-StatusLine
+                    Write-Log -Level INFO -Message ("{0}: recovered after {1}s stall" -f $Label, $maxStall)
+                }
+                $maxStall   = 0
+                $gap        = [Math]::Max(($now - $lastGrowth).TotalSeconds, 1)
+                $rate       = ($bytes - [Math]::Max($lastSize, 0)) / $gap / 1MB
                 $lastSize   = $bytes
                 $lastGrowth = $now
-                Write-Log -Level INFO -Message ("{0}: {1:n2} GB pushed  ({2:n1} MB/s, {3} elapsed)" -f $Label, ($bytes / 1GB), $rate, $el)
+                Write-StatusLine ("  {0}  |  {1:n2} GB pushed  |  {2:n1} MB/s  |  {3} elapsed" -f $Label, ($bytes / 1GB), $rate, $el)
             } else {
-                $stalled = [int]($now - $lastGrowth).TotalSeconds
-                Write-Log -Level WARN -Message ("{0}: no new remote bytes for {1}s (holding {2:n2} GB) -- link may be dead; ssh keepalive force-fails ~180s" -f $Label, $stalled, ([Math]::Max($lastSize, 0) / 1GB))
+                $stalled  = [int]($now - $lastGrowth).TotalSeconds
+                $maxStall = [Math]::Max($maxStall, $stalled)
+                if ($stalled -ge 30) {
+                    Write-StatusLine ("  {0}  |  holding {1:n2} GB  |  STALLED {2}s  |  keepalive/kill ~240s" -f $Label, ([Math]::Max($lastSize, 0) / 1GB), $stalled)
+                } else {
+                    Write-StatusLine ("  {0}  |  {1:n2} GB pushed  |  -- MB/s  |  {2} elapsed" -f $Label, ([Math]::Max($lastSize, 0) / 1GB), $el)
+                }
             }
         } else {
-            Write-Log -Level INFO -Message ("{0}: remote stat unreachable ({1} elapsed) -- link down? local push still running" -f $Label, $el)
+            Write-StatusLine ("  {0}  |  remote stat unreachable  |  {1} elapsed  |  push still running" -f $Label, $el)
         }
         # Backstop kill: if the session never established (pre-auth stall the
         # keepalives can't cover), the remote file stays at 0 bytes and the
         # local ssh can hang forever. Give growth a hard ceiling.
         if ($lastSize -le 0 -and ($now - $started).TotalSeconds -gt 240) {
+            Clear-StatusLine
             Write-Log -Level WARN -Message ("{0}: no remote bytes after 240s -- killing stalled push process" -f $Label)
             try { $proc.Kill() } catch {}
             throw "push stalled before first byte -- link dead"
         }
     }
     $proc.WaitForExit()
+    Clear-StatusLine
     $took = ((Get-Date) - $started).ToString('mm\:ss')
     Write-Log -Level INFO -Message ("push process exited (code {0}) after {1}; {2:n2} GB landed remote" -f $proc.ExitCode, $took, ([Math]::Max($lastSize, 0) / 1GB))
     if ($proc.ExitCode -ne 0) { throw "tar|ssh push failed (exit $($proc.ExitCode))" }
@@ -280,14 +313,16 @@ function Test-RemoteArchive {
     while ($job.State -eq 'Running') {
         Start-Sleep -Seconds 15
         if ($job.State -eq 'Running') {
-            Write-Log -Level INFO -Message ("  still verifying... {0:n0}s elapsed" -f ((Get-Date) - $t0).TotalSeconds)
+            Write-StatusLine ("  verifying remote archive... {0:n0}s elapsed" -f ((Get-Date) - $t0).TotalSeconds)
         }
         if (((Get-Date) - $t0).TotalSeconds -gt 300) {
+            Clear-StatusLine
             Stop-Job $job
             Remove-Job $job -Force
             throw "remote verify timed out after 300s for $RemoteFile -- link dead"
         }
     }
+    Clear-StatusLine
     $raw = @(Receive-Job $job)
     Remove-Job $job -Force
     $exitLine = @($raw | Where-Object { "$_" -match '^SSH-EXIT:' })[-1]
