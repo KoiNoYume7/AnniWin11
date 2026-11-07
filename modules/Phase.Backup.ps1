@@ -237,7 +237,7 @@ function Invoke-TarSshPush {
     # Start-Process keeps tar stderr on the console; we poll the remote file
     # size so a multi-GB push has a visible heartbeat instead of silence.
     $proc = Start-Process -FilePath cmd.exe -ArgumentList '/c', $cmdLine -NoNewWindow -PassThru
-    Write-Log -Level INFO -Message "push process started (pid $($proc.Id)); polling remote size every 10s"
+    Write-Log -Level INFO -Message ("push process started (pid {0}); polling every 10s; status line: {1}" -f $proc.Id, $(if ([Console]::IsOutputRedirected) { 'appended (stdout redirected)' } else { 'in-place' }))
     $pollSec    = 10
     $lastSize   = -1L
     $lastGrowth = Get-Date
@@ -302,11 +302,16 @@ function Test-RemoteArchive {
         [string]$RemoteFile,
         [long]$ExpectedEntries = -1
     )
-    $rc = "tar -tzf '$RemoteFile' | wc -l && wc -c < '$RemoteFile'"
+    # --warning=no-unknown-keyword: Windows bsdtar writes PAX headers
+    # (SCHILY.fflags) that make GNU tar warn on every entry -- thousands of
+    # stderr lines that are pure noise and, under EAP=Stop, fatal.
+    $rc = "tar --warning=no-unknown-keyword -tzf '$RemoteFile' | wc -l && wc -c < '$RemoteFile'"
     Write-Log -Level INFO -Message "verifying -> $RemoteFile (remote tar -tzf reads the whole stream)"
     $job = Start-Job -ScriptBlock {
         param($a, $s, $c)
-        & ssh @a $s $c
+        $ErrorActionPreference = 'Continue'
+        $PSNativeCommandUseErrorActionPreference = $false
+        & ssh @a $s $c 2>&1
         "SSH-EXIT:$LASTEXITCODE"
     } -ArgumentList $SshArgs, $Spec, $rc
     $t0 = Get-Date
@@ -511,11 +516,28 @@ function Invoke-BackupPhase {
             $done = $false
             for ($attempt = 1; $attempt -le $maxTries -and -not $done; $attempt++) {
                 try {
-                    Invoke-TarSshPush -SshPrefix $sshPre -RemoteFile $p.RemoteFile -TarArgs $p.TarArgs `
-                            -SshArgs $conn.SshArgs -Spec $spec -Label $p.Label `
-                            -ExpectedRawBytes ([long]$p.RawBytes)
-                    $v = Test-RemoteArchive -SshArgs $conn.SshArgs -Spec $spec `
-                            -RemoteFile $p.RemoteFile -ExpectedEntries $p.ExpectedEntries
+                    $v = $null
+                    if ($attempt -gt 1) {
+                        # A failed attempt may have completed the upload and
+                        # only died during verify -- if the remote file already
+                        # validates, don't re-stream it.
+                        Write-Log -Level INFO -Message 'checking whether the previous attempt left a complete remote archive...'
+                        try {
+                            $v = Test-RemoteArchive -SshArgs $conn.SshArgs -Spec $spec `
+                                    -RemoteFile $p.RemoteFile -ExpectedEntries $p.ExpectedEntries
+                            Write-Log -Level OK -Message "previous attempt's archive verifies -- skipping re-push"
+                        } catch {
+                            Write-Log -Level INFO -Message "remote archive incomplete -- re-pushing"
+                            $v = $null
+                        }
+                    }
+                    if (-not $v) {
+                        Invoke-TarSshPush -SshPrefix $sshPre -RemoteFile $p.RemoteFile -TarArgs $p.TarArgs `
+                                -SshArgs $conn.SshArgs -Spec $spec -Label $p.Label `
+                                -ExpectedRawBytes ([long]$p.RawBytes)
+                        $v = Test-RemoteArchive -SshArgs $conn.SshArgs -Spec $spec `
+                                -RemoteFile $p.RemoteFile -ExpectedEntries $p.ExpectedEntries
+                    }
                     $archives += [PSCustomObject]@{
                         file     = (Split-Path $p.RemoteFile -Leaf)
                         source   = $p.Label
