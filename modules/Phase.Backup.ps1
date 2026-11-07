@@ -124,10 +124,17 @@ function Invoke-BackupRemotePreflight {
         throw 'Backup.Remote is enabled but User/Host/Path is incomplete.'
     }
     $spec = "$($Remote.User)@$($Remote.Host)"
-    if (-not (Test-NetConnection -ComputerName $Remote.Host -Port 22 -InformationLevel Quiet -WarningAction SilentlyContinue)) {
-        throw "$($Remote.Host):22 unreachable -- is Tailscale up?"
-    }
-    Write-Log -Level OK -Message "$($Remote.Host):22 reachable"
+    # Raw socket probe -- Test-NetConnection leaves a ghost "Attempting TCP
+    # connect" progress frame on the console and can hang for 20+s.
+    $tcp = New-Object System.Net.Sockets.TcpClient
+    try {
+        $iar = $tcp.BeginConnect($Remote.Host, 22, $null, $null)
+        if (-not $iar.AsyncWaitHandle.WaitOne(8000)) { throw 'connect timeout' }
+        $tcp.EndConnect($iar)
+        Write-Log -Level OK -Message "$($Remote.Host):22 reachable"
+    } catch {
+        throw "$($Remote.Host):22 unreachable ($($_.Exception.Message)) -- is Tailscale up?"
+    } finally { $tcp.Close() }
 
     $base = Get-BackupSshBase -Remote $Remote
 
@@ -153,13 +160,27 @@ function Invoke-TarSshPush {
     param(
         [string]$SshPrefix,
         [string]$RemoteFile,
-        [string]$TarArgs
+        [string]$TarArgs,
+        [string[]]$PollArgs,   # ssh argv (auth opts + spec) for remote stat
+        [string]$Label
     )
     # cmd.exe pipeline, not PowerShell -- PS pipelines can corrupt binary data.
     $cmdLine = "tar $TarArgs | ssh $SshPrefix `"cat > '$RemoteFile'`""
     Write-Log -Level STEP -Message "pushing -> $RemoteFile"
-    & cmd.exe /c $cmdLine
-    if ($LASTEXITCODE -ne 0) { throw "tar|ssh push failed (exit $LASTEXITCODE)" }
+    # Start-Process keeps tar stderr on the console; we poll the remote file
+    # size so a multi-GB push has a visible heartbeat instead of silence.
+    $proc = Start-Process -FilePath cmd.exe -ArgumentList '/c', $cmdLine -NoNewWindow -PassThru
+    $lastSize = -1L
+    while (-not $proc.HasExited) {
+        Start-Sleep -Seconds 15
+        $sz = (& ssh @PollArgs "stat -c%s '$RemoteFile'" 2>$null)
+        if ("$sz" -match '^\d+$' -and [long]"$sz" -ne $lastSize) {
+            $lastSize = [long]"$sz"
+            Write-Log -Level INFO -Message ("{0}: {1:n2} GB pushed" -f $Label, ($lastSize / 1GB))
+        }
+    }
+    $proc.WaitForExit()
+    if ($proc.ExitCode -ne 0) { throw "tar|ssh push failed (exit $($proc.ExitCode))" }
 }
 
 function Test-RemoteArchive {
@@ -313,7 +334,7 @@ function Invoke-BackupPhase {
             $totalBytes += ($chunks[$cn] | Measure-Object -Property Length -Sum).Sum
         }
         Write-Log -Level INFO -Message ("{0}: {1:n0} files, ~{2:n1} GB in {3} chunk(s)" -f $s.Path, $totalFiles, ($totalBytes / 1GB), $chunks.Count)
-        foreach ($cn in $chunks.Keys) {
+        foreach ($cn in ($chunks.Keys | Sort-Object)) {
             $safe     = ($cn -replace '[^\w.-]', '_')
             $listPath = Join-Path $env:TEMP "anni-backup-$leaf-$safe-$stamp.txt"
             New-BackupFileList -Files $chunks[$cn] -ListPath $listPath
@@ -335,7 +356,9 @@ function Invoke-BackupPhase {
             $done = $false
             for ($attempt = 1; $attempt -le $maxTries -and -not $done; $attempt++) {
                 try {
-                    Invoke-TarSshPush -SshPrefix $sshPre -RemoteFile $p.RemoteFile -TarArgs $p.TarArgs
+                    Invoke-TarSshPush -SshPrefix $sshPre -RemoteFile $p.RemoteFile -TarArgs $p.TarArgs `
+                            -PollArgs (@($conn.SshArgs) + $spec) -Label $p.Label
+                    Write-Log -Level INFO -Message "verifying -> $($p.RemoteFile)"
                     $v = Test-RemoteArchive -SshArgs $conn.SshArgs -Spec $spec `
                             -RemoteFile $p.RemoteFile -ExpectedEntries $p.ExpectedEntries
                     $archives += [PSCustomObject]@{
