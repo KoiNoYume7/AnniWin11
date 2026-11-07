@@ -15,7 +15,11 @@ param(
     [switch]$DryRun,
     [switch]$Resume,
     [switch]$Yes,
-    [string[]]$Only
+    [string[]]$Only,
+    [switch]$Status,
+    [switch]$Verify,
+    [switch]$Convert,
+    [string]$Orchestrator = 'Invoke-Setup.ps1'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,7 +33,7 @@ Write-Section 'AnniWin11 v2 :: bootstrap'
 
 # --- 1. Elevation ----------------------------------------------------------
 if (-not (Test-Admin)) {
-    Write-Log -Level ERROR -Message 'Not running as Administrator. Re-launch via setup.bat.'
+    Write-Log -Level ERROR -Message 'Not running as Administrator. Re-launch via anni.bat.'
     Stop-Log
     exit 1
 }
@@ -39,7 +43,7 @@ Write-Log -Level OK -Message 'Running elevated.'
 $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
 if (-not $winget) {
     Write-Log -Level ERROR -Message 'winget (App Installer) not found on this system.'
-    Write-Log -Level WARN  -Message 'Install "App Installer" from https://aka.ms/getwinget, then re-run setup.bat.'
+    Write-Log -Level WARN  -Message 'Install "App Installer" from https://aka.ms/getwinget, then re-run.'
     Stop-Log
     exit 1
 }
@@ -76,14 +80,14 @@ if (-not $pwshPath) {
 
 if (-not $pwshPath -and -not $DryRun) {
     Write-Log -Level ERROR -Message 'PowerShell 7 install failed or pwsh.exe not found.'
-    Write-Log -Level WARN  -Message 'Install manually from https://aka.ms/powershell then re-run setup.bat.'
+    Write-Log -Level WARN  -Message 'Install manually from https://aka.ms/powershell then re-run.'
     Stop-Log
     exit 1
 }
 if ($pwshPath) { Write-Log -Level OK -Message "PowerShell 7: $pwshPath" }
 
 # --- 4. Relaunch orchestrator under pwsh 7 ---------------------------------
-$orchestrator = Join-Path $root 'Invoke-Setup.ps1'
+$orchestrator = Join-Path $root $Orchestrator
 if (-not (Test-Path -LiteralPath $orchestrator)) {
     Write-Log -Level ERROR -Message "Orchestrator not found: $orchestrator"
     Stop-Log
@@ -95,6 +99,9 @@ if ($DryRun) { $fwd += '-DryRun' }
 if ($Resume) { $fwd += '-Resume' }
 if ($Yes)    { $fwd += '-Yes' }
 if ($Only -and $Only.Count -gt 0) { $fwd += '-Only'; $fwd += $Only }
+if ($Status)  { $fwd += '-Status' }
+if ($Verify)  { $fwd += '-Verify' }
+if ($Convert) { $fwd += '-Convert' }
 
 Write-Section 'Handing off to orchestrator (pwsh 7)'
 Stop-Log   # child process starts its own transcript

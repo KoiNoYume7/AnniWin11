@@ -1,38 +1,33 @@
 # ============================================================================
-#  Log.ps1  --  Slim logging + transcript for AnniWin11 v2
+#  Log.ps1  --  v2-compatible logging facade over the AnniLog module
+#
+#  The real engine is lib/AnniLog.psm1 (the shared module, same build as
+#  AnniAudio). This file is a thin shim so all existing v2 code can keep
+#  calling Write-Log / Write-Section / Initialize-Log / Stop-Log.
+#
+#  Level mapping (v2 -> AnniLog):  STEP -> INFO,  OK -> SUCCESS,
+#                                  WARN -> WARNING, rest pass through.
+#
 #  Dot-source this file. Compatible with Windows PowerShell 5.1 and pwsh 7+.
 # ============================================================================
 
-# Script-scoped state so callers don't have to thread a logger object around.
-$script:AnniLogFile        = $null
-$script:AnniTranscriptOn   = $false
-$script:AnniMinLevel       = 'INFO'
+$script:AnniLogFile      = $null
+$script:AnniTranscriptOn = $false
 
-# Level ordering for min-level filtering.
-$script:AnniLevelRank = @{
-    DEBUG = 0
-    INFO  = 1
-    STEP  = 2
-    OK    = 2
-    WARN  = 3
-    ERROR = 4
-}
-
-$script:AnniLevelColor = @{
-    DEBUG = 'DarkGray'
-    INFO  = 'Gray'
-    STEP  = 'Cyan'
-    OK    = 'Green'
-    WARN  = 'Yellow'
-    ERROR = 'Red'
+# v2 level -> AnniLog level
+$script:AnniLevelMap = @{
+    DEBUG = 'DEBUG'
+    INFO  = 'INFO'
+    STEP  = 'INFO'
+    OK    = 'SUCCESS'
+    WARN  = 'WARNING'
+    ERROR = 'ERROR'
 }
 
 function Initialize-Log {
     <#
-        Sets up the log file + optional transcript. Safe to call once at startup.
-        -LogDir    directory for logs (created if missing)
-        -MinLevel  lowest level to emit (DEBUG|INFO|STEP|OK|WARN|ERROR)
-        -Transcript  start a full console transcript alongside the structured log
+        Imports AnniLog.psm1, starts the module session on a timestamped file
+        inside -LogDir, and optionally starts a console transcript alongside.
     #>
     param(
         [Parameter(Mandatory)][string]$LogDir,
@@ -44,9 +39,14 @@ function Initialize-Log {
         New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
     }
 
+    Import-Module (Join-Path $PSScriptRoot 'AnniLog.psm1') -Force
+
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $script:AnniLogFile  = Join-Path $LogDir "anni-$stamp.log"
-    $script:AnniMinLevel = $MinLevel
+    $script:AnniLogFile = Join-Path $LogDir "anni-$stamp.log"
+
+    $mapped = $script:AnniLevelMap[$MinLevel]
+    if (-not $mapped) { $mapped = 'INFO' }
+    Initialize-AnniLog -LogFilePath $script:AnniLogFile -LogLevel $mapped -EnableStopwatch
 
     if ($Transcript) {
         $tpath = Join-Path $LogDir "transcript-$stamp.log"
@@ -54,7 +54,6 @@ function Initialize-Log {
             Start-Transcript -Path $tpath -Append -ErrorAction Stop | Out-Null
             $script:AnniTranscriptOn = $true
         } catch {
-            # Transcript already running or unsupported host; not fatal.
             $script:AnniTranscriptOn = $false
         }
     }
@@ -64,28 +63,14 @@ function Initialize-Log {
 
 function Write-Log {
     <#
-        Writes a coloured console line and appends a structured line to the log
-        file. Levels: DEBUG, INFO, STEP, OK, WARN, ERROR.
+        v2 facade: same signature as before. Levels DEBUG, INFO, STEP, OK,
+        WARN, ERROR map onto AnniLog's DEBUG/INFO/SUCCESS/WARNING/ERROR.
     #>
     param(
         [ValidateSet('DEBUG','INFO','STEP','OK','WARN','ERROR')]
         [string]$Level = 'INFO',
         [Parameter(Mandatory, Position = 0)][string]$Message
     )
-
-    $rank    = $script:AnniLevelRank[$Level]
-    $minRank = $script:AnniLevelRank[$script:AnniMinLevel]
-    if ($null -eq $minRank) { $minRank = 1 }
-
-    $ts   = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
-    $line = "[{0}] [{1,-5}] {2}" -f $ts, $Level, $Message
-
-    # Always persist to file (even below console threshold) if a file is set.
-    if ($script:AnniLogFile) {
-        try { Add-Content -LiteralPath $script:AnniLogFile -Value $line -Encoding UTF8 } catch { }
-    }
-
-    if ($rank -lt $minRank) { return }
 
     $prefix = switch ($Level) {
         'STEP'  { '==> ' }
@@ -94,8 +79,10 @@ function Write-Log {
         'ERROR' { '  x ' }
         default { '    ' }
     }
-    $color = $script:AnniLevelColor[$Level]
-    Write-Host ($prefix + $Message) -ForegroundColor $color
+
+    $mapped = $script:AnniLevelMap[$Level]
+    if (-not $mapped) { $mapped = 'INFO' }
+    Write-AnniLog -Level $mapped -Message ($prefix + $Message)
 }
 
 function Write-Section {
@@ -109,5 +96,8 @@ function Stop-Log {
     if ($script:AnniTranscriptOn) {
         try { Stop-Transcript | Out-Null } catch { }
         $script:AnniTranscriptOn = $false
+    }
+    if (Get-Command Close-AnniLog -ErrorAction SilentlyContinue) {
+        Close-AnniLog
     }
 }

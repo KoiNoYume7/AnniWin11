@@ -17,24 +17,27 @@ The project is evolving from a personal setup script into a general-purpose publ
 Two generations of entry points coexist (v2 is in development on `dev`):
 
 ```
-v1 (stable):  setup.bat
+v1 (stable):  setup.bat (archived -> .local/archive/bats/)
                 -> UAC elevation check
                 -> PowerShell 7 bootstrap (install if missing)
                 -> Launch src/Main.ps1 via pwsh   (interactive menu)
+                (run `pwsh -File src\Main.ps1` elevated directly)
 
-v2 (dev):     setup-v2.bat
+v2 (dev):     anni.bat
                 -> UAC elevation check
                 -> bootstrap.ps1 (Windows PowerShell 5.1: admin + winget
                    checks, installs/locates pwsh 7)
-                -> Invoke-Setup.ps1 via pwsh     (phase orchestrator)
+                -> AnniWin11.ps1 via pwsh  (converged orchestrator,
+                   reads config/machine.psd1)
 ```
 
 ## Directory Layout
 
 ```
 AnniWin11/
-  setup.bat              v1 entry point (batch, handles elevation)
-  setup-v2.bat           v2 entry point (batch, elevation -> bootstrap.ps1)
+  anni.bat               converged entry (batch, elevation -> bootstrap.ps1)
+  AnniWin11.ps1          converged orchestrator (pwsh 7, unified config)
+  setup.bat/setup-v2.bat archived in .local/archive/bats/
   bootstrap.ps1          (v2) PS 5.1 bootstrap: winget + PS7 -> Invoke-Setup.ps1
   Invoke-Setup.ps1       (v2) Phase orchestrator
   src/                   v1 user-facing scripts (orchestration, features)
@@ -186,9 +189,9 @@ Invoke-Setup.ps1
 ### Manual run
 
 ```powershell
-setup-v2.bat                  # elevated entry (forwards args)
-setup-v2.bat -Only Backup     # run a single enabled phase
-pwsh -File Invoke-Setup.ps1 -DryRun   # preview only, no changes
+anni.bat                          # elevated entry (forwards args)
+anni.bat -Only Backup             # run a single enabled phase
+pwsh -File AnniWin11.ps1 -DryRun  # preview only, no changes
 ```
 
 ### v0.9.0 Convergence layer (in development)
@@ -290,7 +293,7 @@ Write app_configs.json
 ### Current (v0.1.x)
 
 - **DPAPI**: Browser saved passwords and session cookies are encrypted with machine-specific keys. They cannot be restored across Windows reinstalls. Documented and warned at runtime.
-- **UAC**: `setup.bat` requests elevation. Scripts that modify system-level settings (device name, dev mode) require admin rights.
+- **UAC**: `anni.bat` requests elevation. Scripts that modify system-level settings (device name, dev mode) require admin rights.
 - **No credential storage**: AnniWin11 never stores or transmits passwords, API keys, or session tokens.
 
 ### Planned (v0.9.0)

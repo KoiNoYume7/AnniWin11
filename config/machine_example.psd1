@@ -38,7 +38,7 @@
     Settings    = @{
         # OS settings, e.g.: TaskbarAlignment = 'Left'
     }
-    Accounts    = @{ Create = $false }
+    Accounts    = @{ School = @{ Create = $false; UserName = 'School' } }
     DevEnv      = @{
         # GitUser = 'name'; GitEmail = 'mail'; SshKey = $true
     }

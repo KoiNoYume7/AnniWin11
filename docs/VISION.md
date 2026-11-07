@@ -32,7 +32,7 @@ manual steps.
 ### Phase 1: First-Time Setup
 
 ```
-setup.bat
+setup.bat (archived -- v1 entry now: `pwsh -File src\Main.ps1` elevated)
   -> UAC elevation
   -> PS7 bootstrap
   -> Main.ps1

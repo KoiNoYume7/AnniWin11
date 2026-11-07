@@ -16,7 +16,7 @@ See [ROADMAP.md](ROADMAP.md) for milestones and [CHANGELOG.md](CHANGELOG.md) for
 > **In development on `dev`:** a v2 orchestrator lives alongside the classic
 > menu suite -- declarative `profile/*.psd1` manifests, idempotent phases, a
 > preflight risk table, `state.json` resume, and reboot-resume. Entry point:
-> `setup-v2.bat` (or `pwsh -File Invoke-Setup.ps1 -DryRun` to preview). The
+> `anni.bat` (or `pwsh -File AnniWin11.ps1 -DryRun` to preview). The
 > menu suite described below remains the stable path.
 
 > **v0.8.0 highlights:** Backup & Restore v2. Every backed-up file now gets
@@ -33,7 +33,7 @@ See [ROADMAP.md](ROADMAP.md) for milestones and [CHANGELOG.md](CHANGELOG.md) for
 
 ### Current
 
-- **One-click setup** -- run `setup.bat` and follow the interactive menu
+- **One-click setup** -- run `pwsh -File src\Main.ps1` elevated and follow the interactive menu (`setup.bat` archived)
 - **App installation** -- install apps via winget, direct download, local installer, or terminal command
 - **Config backup and restore** -- snapshot and restore app configuration files across Windows reinstalls
 - **Windows settings** -- apply OS settings (theme, taskbar, Explorer, dev mode, etc.) from a config file
@@ -62,7 +62,7 @@ For the full long-term architecture, see [docs/VISION.md](docs/VISION.md).
 ## Requirements
 
 - **Windows 11**
-- **PowerShell 7+** (automatically installed by `setup.bat` if missing)
+- **PowerShell 7+** (installed by the bootstrap if missing)
 
 ---
 
@@ -73,12 +73,13 @@ For the full long-term architecture, see [docs/VISION.md](docs/VISION.md).
    git clone https://github.com/KoiNoYume7/AnniWin11.git
    ```
 
-2. Run the setup:
+2. Run the converged entry:
    ```
-   setup.bat
+   anni.bat
    ```
-   This handles UAC elevation, installs PowerShell 7 if needed, and launches the
-   interactive menu.
+   This handles UAC elevation, installs PowerShell 7 if needed, and launches
+   `AnniWin11.ps1`. For the classic v1 menu: `pwsh -File src\Main.ps1`
+   elevated (`setup.bat`/`setup-v2.bat` are archived in `.local/archive/bats/`).
 
 3. First-time setup (option `[1]`):
    - **Step 1:** Select your backup destination drive.
@@ -105,10 +106,10 @@ For the full long-term architecture, see [docs/VISION.md](docs/VISION.md).
 
 ```
 AnniWin11/
-  setup.bat                    v1 entry point (UAC elevation, PS7 bootstrap, Main.ps1)
-  setup-v2.bat                 v2 entry point (elevation -> bootstrap.ps1)
-  bootstrap.ps1                v2 PS 5.1 bootstrap (winget + PS7 checks -> orchestrator)
-  Invoke-Setup.ps1             v2 orchestrator (preflight plan -> confirm -> run phases)
+  anni.bat                     converged entry (UAC elevation -> bootstrap.ps1)
+  AnniWin11.ps1                converged orchestrator (pwsh 7, reads config/machine.psd1)
+  bootstrap.ps1                PS 5.1 bootstrap (winget + PS7 checks -> orchestrator)
+  Invoke-Setup.ps1             legacy v2 orchestrator (profile/*.psd1 driven)
   test_suite.ps1               Pre-reinstall validation suite
   .gitignore
   .gitattributes

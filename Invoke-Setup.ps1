@@ -156,12 +156,12 @@ try {
 }
 catch {
     if ($_.Exception.Message -eq 'AnniAbort') {
-        Write-Log -Level WARN -Message 'Aborted by user. Progress saved; re-run setup.bat to continue.'
+        Write-Log -Level WARN -Message 'Aborted by user. Progress saved; re-run to continue.'
         Stop-Log; exit 2
     }
     Write-Log -Level ERROR -Message "Unhandled error: $($_.Exception.Message)"
     Write-Log -Level ERROR -Message ($_.ScriptStackTrace)
-    Write-Log -Level WARN  -Message 'Progress saved; fix the issue and re-run setup.bat to continue.'
+    Write-Log -Level WARN  -Message 'Progress saved; fix the issue and re-run to continue.'
     Stop-Log
     exit 1
 }

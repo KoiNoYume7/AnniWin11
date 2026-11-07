@@ -185,7 +185,7 @@ Focus: improved backup/restore flows with integrity checks and config file backu
 ## In development -- v2 orchestrator (on `dev`, unversioned)
 
 A second-generation entry path now exists alongside the menu suite:
-`setup-v2.bat` -> `bootstrap.ps1` -> `Invoke-Setup.ps1` runs declarative
+`anni.bat` -> `bootstrap.ps1` -> `AnniWin11.ps1` runs declarative
 `profile/*.psd1` manifests through `modules/Phase.*.ps1`, with idempotent
 operations, a preflight risk table + single confirmation, `state.json` resume,
 and scheduled-task reboot-resume. See `docs/ARCHITECTURE.md` -> "v2 Orchestrator".

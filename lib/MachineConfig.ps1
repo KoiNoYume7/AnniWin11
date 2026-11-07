@@ -58,7 +58,7 @@ function New-MachineConfigSkeleton {
 
         # L2 -- consequential
         Settings    = [ordered]@{}
-        Accounts    = [ordered]@{ Create = $false }
+        Accounts    = [ordered]@{ School = [ordered]@{ Create = $false } }
         DevEnv      = [ordered]@{}
         Backup      = [ordered]@{
             LocalPath = ''

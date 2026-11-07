@@ -12,7 +12,7 @@ coexist in the repo:
   `config/*.json` (generated; `*_example.jsonc` templates are committed).
   Shared helpers in `lib/` (`AnniLog.psm1`, `AnniLogo.psm1`, `Config.ps1`).
 - **v2 (in development on `dev`)** — declarative phase orchestrator:
-  `setup-v2.bat` -> `bootstrap.ps1` (PS 5.1) -> `Invoke-Setup.ps1` (pwsh 7)
+  `anni.bat` -> `bootstrap.ps1` (PS 5.1) -> `AnniWin11.ps1` (pwsh 7)
   -> `modules/Phase.*.ps1`, driven by committed `profile/*.psd1` manifests.
   v2 libs in `lib/{Log,State,Preflight,Elevation,Winget}.ps1` (dot-sourced,
   PS 5.1 + 7 compatible). Idempotent phases, preflight risk table + one
@@ -24,14 +24,16 @@ Default branch of work: `dev`. Versioning: SemVer in docs; v0.x = alpha.
 
 ```powershell
 # v1 stable path
-setup.bat                          # elevated; interactive menu
+pwsh -File src\Main.ps1            # v1 interactive menu (run elevated; old
+                                   # setup.bat lives in .local/archive/bats/)
 pwsh -File test_suite.ps1          # validation suite (run before reinstall)
 
 # v2 path
-setup-v2.bat                       # elevated; real run (prompts once)
-setup-v2.bat -DryRun               # or: preview only, auto-confirms, no writes
-setup-v2.bat -Only Backup          # run a single enabled phase only
-pwsh -File Invoke-Setup.ps1 -DryRun
+anni.bat                           # elevated; real run (prompts once)
+anni.bat -Status                   # show machine config + verify state
+anni.bat -DryRun                   # or: preview only, auto-confirms, no writes
+anni.bat -Only Backup              # run a single enabled phase only
+pwsh -File AnniWin11.ps1 -DryRun   # unelevated preview
 
 # Syntax-check everything (test_suite already does this recursively)
 pwsh -Command "Get-ChildItem -Recurse -Include *.ps1,*.psm1 | ForEach-Object { $null = [System.Management.Automation.PSParser]::Tokenize((Get-Content $_.FullName -Raw), [ref]$null) }"
@@ -68,8 +70,9 @@ SHA256 integrity.
 
 ## Gotchas
 
-- `setup.bat` still launches **v1** (`src\Main.ps1`) — v2 runs via
-  `setup-v2.bat` or `Invoke-Setup.ps1` directly.
+- The old `setup.bat`/`setup-v2.bat` are archived in `.local/archive/bats/`.
+  v1 runs via `pwsh -File src\Main.ps1` (elevated); the converged path is
+  `anni.bat` -> `AnniWin11.ps1` (reads `config/machine.psd1`).
 - `bootstrap.ps1` must stay Windows PowerShell **5.1**-compatible (it runs
   before pwsh 7 is guaranteed to exist).
 - `state.json` is written by real v2 runs at the repo root — gitignored; delete
