@@ -74,9 +74,8 @@ function New-BackupFileList {
 
 function Get-BackupSshBase {
     # Option set reused by every ssh call in this run:
-    #   -i <key>            when Backup.Remote.KeyPath is configured + on disk
-    #   ControlMaster mux   a password (if still needed) is asked ONCE per run
-    #   ConnectTimeout      unreachable hosts fail instead of hanging
+    #   -i <key> + IdentitiesOnly  when Backup.Remote.KeyPath is set + on disk
+    #   ConnectTimeout             unreachable hosts fail instead of hanging
     param($Remote)
     $opts = @()
     if ($Remote.KeyPath) {
@@ -88,9 +87,10 @@ function Get-BackupSshBase {
         }
         else { Write-Log -Level WARN -Message "Backup.Remote.KeyPath not on disk: $kp" }
     }
-    $sock = Join-Path $env:TEMP "anni-ssh-mux-$($Remote.Host)-22"
-    $opts += @('-o', 'ControlMaster=auto', '-o', "ControlPath=$sock",
-               '-o', 'ControlPersist=600', '-o', 'ConnectTimeout=10')
+    # NOTE: no ControlMaster mux -- Win32-OpenSSH's mux is unreliable
+    # ("getsockname failed: Not a socket" kills the connection), and the
+    # design is key auth anyway.
+    $opts += @('-o', 'ConnectTimeout=10')
     return $opts
 }
 
@@ -120,7 +120,7 @@ function Invoke-BackupRemotePreflight {
         $base += @('-o', 'BatchMode=yes')
         Write-Log -Level OK -Message 'SSH key auth OK -- fully non-interactive'
     } else {
-        Write-Log -Level WARN -Message 'SSH key auth failed -- password will be asked once (mux). Unattended runs need tools/Deploy-BackupKey.ps1'
+        Write-Log -Level WARN -Message 'SSH key auth failed -- password-capable remotes will prompt per call; pubkey-only remotes need tools/Deploy-BackupKey.ps1'
     }
 
     & ssh @base $spec "mkdir -p '$($Remote.Path)' && df -h '$($Remote.Path)' | tail -1"
