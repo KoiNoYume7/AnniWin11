@@ -28,7 +28,7 @@ function Get-BackupPlan {
         $items += 'push state export archive to remote'
         $items += 'verify each remote archive (tar -tzf stream + byte/entry count)'
         foreach ($s in @($b.Sources) | Where-Object { $_ -and $_.Path }) {
-            $items += "archive source $($s.Path) -> remote (excl: $($s.Exclude -join ', '))"
+            $items += "archive source $($s.Path) -> remote, chunked per top-level dir + retried (excl: $($s.Exclude -join ', '))"
         }
     }
     elseif (@($b.Sources | Where-Object { $_ -and $_.Path }).Count -gt 0) {
@@ -65,6 +65,21 @@ function Get-BackupSourceFiles {
     return $files
 }
 
+function Get-BackupChunks {
+    # Partitions a source into per-top-level-directory chunks (+ '_root' for
+    # loose files). One big tar stream dies wholesale on a link drop; a
+    # dropped chunk only invalidates itself and is retryable.
+    param([string]$Root, [string[]]$Exclude)
+    $all    = Get-BackupSourceFiles -Root $Root -Exclude $Exclude
+    $groups = [ordered]@{}
+    foreach ($f in $all) {
+        $seg = if ($f.Rel -match '/') { ($f.Rel -split '/')[0] } else { '_root' }
+        if (-not $groups.Contains($seg)) { $groups[$seg] = @() }
+        $groups[$seg] += $f
+    }
+    return $groups
+}
+
 function New-BackupFileList {
     # BOM-free UTF-8 -- a BOM makes GNU tar -T misread the first entry.
     # LF-only newlines: WriteAllLines emits CRLF on Windows and tar -T would
@@ -91,8 +106,9 @@ function Get-BackupSshBase {
     }
     # NOTE: no ControlMaster mux -- Win32-OpenSSH's mux is unreliable
     # ("getsockname failed: Not a socket" kills the connection), and the
-    # design is key auth anyway.
-    $opts += @('-o', 'ConnectTimeout=10')
+    # design is key auth anyway. Keepalives ride out NAT/idle drops.
+    $opts += @('-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=30',
+               '-o', 'ServerAliveCountMax=6')
     return $opts
 }
 
@@ -210,9 +226,10 @@ function Invoke-BackupPhase {
             Write-Log -Level WARN -Message "[dry-run] would push archives to $($r.User)@$($r.Host):$($r.Path)/"
             foreach ($s in @($b.Sources) | Where-Object { $_ -and $_.Path }) {
                 if (Test-Path -LiteralPath $s.Path) {
-                    $files = Get-BackupSourceFiles -Root $s.Path -Exclude ([string[]]$s.Exclude)
-                    $bytes = ($files | Measure-Object -Property Length -Sum).Sum
-                    Write-Log -Level WARN -Message ("[dry-run]   {0}: {1:n0} files, ~{2:n1} GB" -f $s.Path, $files.Count, ($bytes / 1GB))
+                    $chunks = Get-BackupChunks -Root $s.Path -Exclude ([string[]]$s.Exclude)
+                    $files  = $chunks.Values | ForEach-Object { $_ }
+                    $bytes  = ($files | Measure-Object -Property Length -Sum).Sum
+                    Write-Log -Level WARN -Message ("[dry-run]   {0}: {1:n0} files, ~{2:n1} GB in {3} chunk(s)" -f $s.Path, @($files).Count, ($bytes / 1GB), $chunks.Count)
                 } else {
                     Write-Log -Level WARN -Message "[dry-run]   $($s.Path): NOT FOUND (skipped at run time)"
                 }
@@ -281,47 +298,64 @@ function Invoke-BackupPhase {
         }
     }
 
-    # 2b. configured sources
+    # 2b. configured sources -- chunked per top-level dir, each retryable
     $listPaths = @{}
     foreach ($s in @($b.Sources) | Where-Object { $_ -and $_.Path }) {
         if (-not (Test-Path -LiteralPath $s.Path)) {
             Write-Log -Level WARN -Message "source not found, skipping: $($s.Path)"
             continue
         }
-        $leaf     = ((Split-Path $s.Path -Leaf) -replace '[^\w.-]', '_').ToLower()
-        $files    = Get-BackupSourceFiles -Root $s.Path -Exclude ([string[]]$s.Exclude)
-        $bytes    = ($files | Measure-Object -Property Length -Sum).Sum
-        $listPath = Join-Path $env:TEMP "anni-backup-$leaf-$stamp.txt"
-        New-BackupFileList -Files $files -ListPath $listPath
-        $listPaths[$leaf] = $listPath
-        Write-Log -Level INFO -Message ("{0}: {1:n0} files, ~{2:n1} GB queued" -f $s.Path, $files.Count, ($bytes / 1GB))
-        $pushes += @{
-            RemoteFile      = "$($r.Path)/$leaf-$stamp.tar.gz"
-            TarArgs         = "-czf - -C `"$($s.Path)`" -T `"$listPath`""
-            Label           = $s.Path
-            ExpectedEntries = [long]$files.Count
+        $leaf   = ((Split-Path $s.Path -Leaf) -replace '[^\w.-]', '_').ToLower()
+        $chunks = Get-BackupChunks -Root $s.Path -Exclude ([string[]]$s.Exclude)
+        $totalBytes = 0; $totalFiles = 0
+        foreach ($cn in $chunks.Keys) {
+            $totalFiles += $chunks[$cn].Count
+            $totalBytes += ($chunks[$cn] | Measure-Object -Property Length -Sum).Sum
+        }
+        Write-Log -Level INFO -Message ("{0}: {1:n0} files, ~{2:n1} GB in {3} chunk(s)" -f $s.Path, $totalFiles, ($totalBytes / 1GB), $chunks.Count)
+        foreach ($cn in $chunks.Keys) {
+            $safe     = ($cn -replace '[^\w.-]', '_')
+            $listPath = Join-Path $env:TEMP "anni-backup-$leaf-$safe-$stamp.txt"
+            New-BackupFileList -Files $chunks[$cn] -ListPath $listPath
+            $listPaths["$leaf-$safe"] = $listPath
+            $pushes += @{
+                RemoteFile      = "$($r.Path)/$leaf-$safe-$stamp.tar.gz"
+                TarArgs         = "-czf - -C `"$($s.Path)`" -T `"$listPath`""
+                Label           = "$($s.Path)\$cn"
+                ExpectedEntries = [long]$chunks[$cn].Count
+            }
         }
     }
 
     $failures = @()
     $archives = @()
+    $maxTries = 3
     try {
         foreach ($p in $pushes) {
-            try {
-                Invoke-TarSshPush -SshPrefix $sshPre -RemoteFile $p.RemoteFile -TarArgs $p.TarArgs
-                $v = Test-RemoteArchive -SshArgs $conn.SshArgs -Spec $spec `
-                        -RemoteFile $p.RemoteFile -ExpectedEntries $p.ExpectedEntries
-                $archives += [PSCustomObject]@{
-                    file     = (Split-Path $p.RemoteFile -Leaf)
-                    source   = $p.Label
-                    bytes    = $v.Bytes
-                    entries  = $v.Entries
-                    verified = $true
+            $done = $false
+            for ($attempt = 1; $attempt -le $maxTries -and -not $done; $attempt++) {
+                try {
+                    Invoke-TarSshPush -SshPrefix $sshPre -RemoteFile $p.RemoteFile -TarArgs $p.TarArgs
+                    $v = Test-RemoteArchive -SshArgs $conn.SshArgs -Spec $spec `
+                            -RemoteFile $p.RemoteFile -ExpectedEntries $p.ExpectedEntries
+                    $archives += [PSCustomObject]@{
+                        file     = (Split-Path $p.RemoteFile -Leaf)
+                        source   = $p.Label
+                        bytes    = $v.Bytes
+                        entries  = $v.Entries
+                        verified = $true
+                    }
+                    Write-Log -Level OK -Message ("verified: {0}  ({1:n0} entries, {2:n1} MB)" -f $p.RemoteFile, $v.Entries, ($v.Bytes / 1MB))
+                    $done = $true
+                } catch {
+                    if ($attempt -lt $maxTries) {
+                        Write-Log -Level WARN -Message "push attempt $attempt/$maxTries failed for $($p.Label): $($_.Exception.Message) -- retrying"
+                        Start-Sleep -Seconds 5
+                    } else {
+                        $failures += "$($p.Label): $($_.Exception.Message)"
+                        Write-Log -Level WARN -Message "push failed for $($p.Label) after $maxTries attempts."
+                    }
                 }
-                Write-Log -Level OK -Message ("verified: {0}  ({1:n0} entries, {2:n1} MB)" -f $p.RemoteFile, $v.Entries, ($v.Bytes / 1MB))
-            } catch {
-                $failures += "$($p.Label): $($_.Exception.Message)"
-                Write-Log -Level WARN -Message "push failed for $($p.Label): $($_.Exception.Message)"
             }
         }
     } finally {
