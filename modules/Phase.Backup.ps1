@@ -132,6 +132,33 @@ function ConvertTo-CmdArgs {
     ($ArgList | ForEach-Object { '"' + ($_ -replace '"', '""') + '"' }) -join ' '
 }
 
+function Invoke-SshCommand {
+    # ssh call with a HARD timeout. ConnectTimeout only covers the TCP
+    # handshake and ServerAlive* only applies once the SSH session is up --
+    # a blackholed Tailscale path between the two hangs ssh forever
+    # (observed: probe alive 10+ min). Kill the process when it overstays.
+    param(
+        [string[]]$SshArgs,
+        [string]$Spec,
+        [string]$RemoteCommand,
+        [int]$TimeoutSec = 30
+    )
+    $argStr = (@($SshArgs) + $Spec + $RemoteCommand | ForEach-Object {
+        if ($_ -match '\s' -and $_ -notmatch '^".*"$') { '"{0}"' -f $_ } else { $_ }
+    }) -join ' '
+    $outF = Join-Path $env:TEMP "anni-ssh-$([guid]::NewGuid().ToString('N')).out"
+    $proc = Start-Process -FilePath ssh.exe -ArgumentList $argStr -NoNewWindow -PassThru `
+            -RedirectStandardOutput $outF -RedirectStandardError "$outF.err"
+    if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
+        try { $proc.Kill() } catch {}
+        Remove-Item $outF, "$outF.err" -Force -ErrorAction SilentlyContinue
+        return @{ TimedOut = $true; Exit = -1; Output = @() }
+    }
+    $out = @(Get-Content $outF -ErrorAction SilentlyContinue)
+    Remove-Item $outF, "$outF.err" -Force -ErrorAction SilentlyContinue
+    return @{ TimedOut = $false; Exit = $proc.ExitCode; Output = $out }
+}
+
 function Invoke-BackupRemotePreflight {
     param($Remote)
     if (-not ($Remote.User -and $Remote.Host -and $Remote.Path)) {
@@ -154,19 +181,22 @@ function Invoke-BackupRemotePreflight {
 
     # If key auth already works, pin BatchMode: the run can never prompt --
     # a hard requirement for unattended/fast mode.
-    & ssh @base -o BatchMode=yes $spec 'true' *> $null
-    if ($LASTEXITCODE -eq 0) {
+    Write-Log -Level INFO -Message 'probing SSH auth (BatchMode, 20s timeout)...'
+    $probe = Invoke-SshCommand -SshArgs (@($base) + @('-o', 'BatchMode=yes')) -Spec $spec -RemoteCommand 'true' -TimeoutSec 20
+    if (-not $probe.TimedOut -and $probe.Exit -eq 0) {
         $base += @('-o', 'BatchMode=yes')
         Write-Log -Level OK -Message 'SSH key auth OK -- fully non-interactive'
+    } elseif ($probe.TimedOut) {
+        Write-Log -Level WARN -Message 'SSH auth probe timed out after 20s -- link unstable; continuing anyway'
     } else {
         Write-Log -Level WARN -Message 'SSH key auth failed -- password-capable remotes will prompt per call; pubkey-only remotes need tools/Deploy-BackupKey.ps1'
     }
 
-    # Capture the remote output: unassigned native stdout would pollute the
-    # function's return value (callers would get an array, not the hashtable).
-    $df = & ssh @base $spec "mkdir -p '$($Remote.Path)' && df -h '$($Remote.Path)' | tail -1"
-    if ($LASTEXITCODE -ne 0) { throw "SSH preflight failed for $spec (exit $LASTEXITCODE)" }
-    if ($df) { Write-Log -Level INFO -Message "remote df: $(@($df)[-1].ToString().Trim())" }
+    Write-Log -Level INFO -Message 'checking remote dir + free space...'
+    $res = Invoke-SshCommand -SshArgs $base -Spec $spec -RemoteCommand "mkdir -p '$($Remote.Path)' && df -h '$($Remote.Path)' | tail -1" -TimeoutSec 30
+    if ($res.TimedOut) { throw "SSH preflight timed out after 30s for $spec -- Tailscale link unstable; retry the run" }
+    if ($res.Exit -ne 0) { throw "SSH preflight failed for $spec (exit $($res.Exit))" }
+    if ($res.Output) { Write-Log -Level INFO -Message "remote df: $($res.Output[-1].ToString().Trim())" }
     return @{ Spec = $spec; SshArgs = $base }
 }
 
@@ -175,7 +205,8 @@ function Invoke-TarSshPush {
         [string]$SshPrefix,
         [string]$RemoteFile,
         [string]$TarArgs,
-        [string[]]$PollArgs,         # ssh argv (auth opts + spec) for remote stat
+        [string[]]$SshArgs,          # ssh argv (auth opts) for remote stat
+        [string]$Spec,
         [string]$Label,
         [long]$ExpectedRawBytes = 0  # uncompressed hint for context lines
     )
@@ -196,7 +227,8 @@ function Invoke-TarSshPush {
         Start-Sleep -Seconds $pollSec
         $now = Get-Date
         $el  = ($now - $started).ToString('mm\:ss')
-        $sz  = (& ssh @PollArgs "stat -c%s '$RemoteFile'" 2>$null)
+        $r   = Invoke-SshCommand -SshArgs $SshArgs -Spec $Spec -RemoteCommand "stat -c%s '$RemoteFile'" -TimeoutSec 15
+        $sz  = if (-not $r.TimedOut -and $r.Exit -eq 0 -and $r.Output) { "$($r.Output[0])" } else { '' }
         if ("$sz" -match '^\d+$') {
             $bytes = [long]"$sz"
             if ($bytes -gt $lastSize) {
@@ -211,6 +243,14 @@ function Invoke-TarSshPush {
             }
         } else {
             Write-Log -Level INFO -Message ("{0}: remote stat unreachable ({1} elapsed) -- link down? local push still running" -f $Label, $el)
+        }
+        # Backstop kill: if the session never established (pre-auth stall the
+        # keepalives can't cover), the remote file stays at 0 bytes and the
+        # local ssh can hang forever. Give growth a hard ceiling.
+        if ($lastSize -le 0 -and ($now - $started).TotalSeconds -gt 240) {
+            Write-Log -Level WARN -Message ("{0}: no remote bytes after 240s -- killing stalled push process" -f $Label)
+            try { $proc.Kill() } catch {}
+            throw "push stalled before first byte -- link dead"
         }
     }
     $proc.WaitForExit()
@@ -241,6 +281,11 @@ function Test-RemoteArchive {
         Start-Sleep -Seconds 15
         if ($job.State -eq 'Running') {
             Write-Log -Level INFO -Message ("  still verifying... {0:n0}s elapsed" -f ((Get-Date) - $t0).TotalSeconds)
+        }
+        if (((Get-Date) - $t0).TotalSeconds -gt 300) {
+            Stop-Job $job
+            Remove-Job $job -Force
+            throw "remote verify timed out after 300s for $RemoteFile -- link dead"
         }
     }
     $raw = @(Receive-Job $job)
@@ -432,7 +477,7 @@ function Invoke-BackupPhase {
             for ($attempt = 1; $attempt -le $maxTries -and -not $done; $attempt++) {
                 try {
                     Invoke-TarSshPush -SshPrefix $sshPre -RemoteFile $p.RemoteFile -TarArgs $p.TarArgs `
-                            -PollArgs (@($conn.SshArgs) + $spec) -Label $p.Label `
+                            -SshArgs $conn.SshArgs -Spec $spec -Label $p.Label `
                             -ExpectedRawBytes ([long]$p.RawBytes)
                     $v = Test-RemoteArchive -SshArgs $conn.SshArgs -Spec $spec `
                             -RemoteFile $p.RemoteFile -ExpectedEntries $p.ExpectedEntries
