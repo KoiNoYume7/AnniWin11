@@ -52,6 +52,29 @@ $KeyPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPa
 $pub = "$KeyPath.pub"
 if (-not (Test-Path -LiteralPath $pub)) { throw "Public key not found: $pub" }
 
+# --- passphrase probe ---------------------------------------------------------
+# An encrypted private key is useless for unattended runs: without an unlocked
+# agent there is nobody to answer the prompt. When the chosen key is protected
+# (or missing), fall back to a dedicated unencrypted backup key pair.
+$probe = '' | & ssh-keygen -yf $KeyPath 2>&1
+if (-not ($probe -match 'ssh-')) {
+    Write-Host "Key is passphrase-protected or unreadable -- cannot serve unattended runs." -ForegroundColor Yellow
+    $KeyPath = Join-Path "$env:USERPROFILE\.ssh" 'anni_backup_ed25519'
+    $pub     = "$KeyPath.pub"
+    if (-not (Test-Path -LiteralPath $pub)) {
+        Write-Host "Generating dedicated backup key: $KeyPath (no passphrase)" -ForegroundColor Cyan
+        # -N '': PS 5.1 drops the empty arg (needs '""'), pwsh 7 needs ''.
+        $kgArgs = @('-t','ed25519','-f',$KeyPath,'-C',"anni-backup@$env:COMPUTERNAME",'-q')
+        if ($PSVersionTable.PSVersion.Major -ge 7) { $kgArgs += @('-N','') } else { $kgArgs += @('-N','""') }
+        & ssh-keygen @kgArgs | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $pub)) {
+            throw "key generation failed: $KeyPath"
+        }
+    } else {
+        Write-Host "Reusing existing dedicated backup key: $KeyPath" -ForegroundColor Cyan
+    }
+}
+
 Write-Host "Key  : $pub" -ForegroundColor Gray
 Write-Host "Host : $Spec" -ForegroundColor Gray
 Write-Host ''
