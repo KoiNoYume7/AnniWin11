@@ -68,14 +68,28 @@ function Get-BackupSourceFiles {
 function Get-BackupChunks {
     # Partitions a source into per-top-level-directory chunks (+ '_root' for
     # loose files). One big tar stream dies wholesale on a link drop; a
-    # dropped chunk only invalidates itself and is retryable.
+    # dropped chunk only invalidates itself and is retryable. Scanning is
+    # per-dir on purpose: each dir prints its own progress line instead of
+    # one silent 11k-file enumeration.
     param([string]$Root, [string[]]$Exclude)
-    $all    = Get-BackupSourceFiles -Root $Root -Exclude $Exclude
     $groups = [ordered]@{}
-    foreach ($f in $all) {
-        $seg = if ($f.Rel -match '/') { ($f.Rel -split '/')[0] } else { '_root' }
-        if (-not $groups.Contains($seg)) { $groups[$seg] = @() }
-        $groups[$seg] += $f
+    Write-Log -Level INFO -Message "scanning $Root (each top-level dir = one chunk)..."
+    foreach ($top in (Get-ChildItem -LiteralPath $Root -Force -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        if (Test-BackupExcluded -RelativePath $top.Name -Exclude $Exclude) { continue }
+        if ($top.PSIsContainer) {
+            $files = @(Get-BackupSourceFiles -Root $top.FullName -Exclude $Exclude |
+                ForEach-Object { @{ Rel = "$($top.Name)/$($_.Rel)"; Length = $_.Length } })
+            $gb = (($files | Measure-Object -Property Length -Sum).Sum / 1GB)
+            Write-Log -Level INFO -Message ("  {0,-22} {1,7:n0} files, ~{2:n2} GB" -f $top.Name, $files.Count, $gb)
+            if ($files.Count -gt 0) { $groups[$top.Name] = $files }
+        } else {
+            if (-not $groups.Contains('_root')) { $groups['_root'] = @() }
+            $groups['_root'] += @{ Rel = $top.Name; Length = $top.Length }
+        }
+    }
+    if ($groups['_root']) {
+        $gb = (($groups['_root'] | Measure-Object -Property Length -Sum).Sum / 1GB)
+        Write-Log -Level INFO -Message ("  {0,-22} {1,7:n0} files, ~{2:n2} GB" -f '_root', $groups['_root'].Count, $gb)
     }
     return $groups
 }
@@ -161,25 +175,47 @@ function Invoke-TarSshPush {
         [string]$SshPrefix,
         [string]$RemoteFile,
         [string]$TarArgs,
-        [string[]]$PollArgs,   # ssh argv (auth opts + spec) for remote stat
-        [string]$Label
+        [string[]]$PollArgs,         # ssh argv (auth opts + spec) for remote stat
+        [string]$Label,
+        [long]$ExpectedRawBytes = 0  # uncompressed hint for context lines
     )
     # cmd.exe pipeline, not PowerShell -- PS pipelines can corrupt binary data.
     $cmdLine = "tar $TarArgs | ssh $SshPrefix `"cat > '$RemoteFile'`""
-    Write-Log -Level STEP -Message "pushing -> $RemoteFile"
+    $ctx = if ($ExpectedRawBytes -gt 0) { " (~{0:n2} GB raw)" -f ($ExpectedRawBytes / 1GB) } else { '' }
+    Write-Log -Level STEP -Message "pushing -> $RemoteFile$ctx"
+    Write-Log -Level INFO -Message "pipeline: $cmdLine"
     # Start-Process keeps tar stderr on the console; we poll the remote file
     # size so a multi-GB push has a visible heartbeat instead of silence.
     $proc = Start-Process -FilePath cmd.exe -ArgumentList '/c', $cmdLine -NoNewWindow -PassThru
-    $lastSize = -1L
+    Write-Log -Level INFO -Message "push process started (pid $($proc.Id)); polling remote size every 10s"
+    $pollSec    = 10
+    $lastSize   = -1L
+    $lastGrowth = Get-Date
+    $started    = Get-Date
     while (-not $proc.HasExited) {
-        Start-Sleep -Seconds 15
-        $sz = (& ssh @PollArgs "stat -c%s '$RemoteFile'" 2>$null)
-        if ("$sz" -match '^\d+$' -and [long]"$sz" -ne $lastSize) {
-            $lastSize = [long]"$sz"
-            Write-Log -Level INFO -Message ("{0}: {1:n2} GB pushed" -f $Label, ($lastSize / 1GB))
+        Start-Sleep -Seconds $pollSec
+        $now = Get-Date
+        $el  = ($now - $started).ToString('mm\:ss')
+        $sz  = (& ssh @PollArgs "stat -c%s '$RemoteFile'" 2>$null)
+        if ("$sz" -match '^\d+$') {
+            $bytes = [long]"$sz"
+            if ($bytes -gt $lastSize) {
+                $gap    = [Math]::Max(($now - $lastGrowth).TotalSeconds, 1)
+                $rate   = ($bytes - [Math]::Max($lastSize, 0)) / $gap / 1MB
+                $lastSize   = $bytes
+                $lastGrowth = $now
+                Write-Log -Level INFO -Message ("{0}: {1:n2} GB pushed  ({2:n1} MB/s, {3} elapsed)" -f $Label, ($bytes / 1GB), $rate, $el)
+            } else {
+                $stalled = [int]($now - $lastGrowth).TotalSeconds
+                Write-Log -Level WARN -Message ("{0}: no new remote bytes for {1}s (holding {2:n2} GB) -- link may be dead; ssh keepalive force-fails ~180s" -f $Label, $stalled, ([Math]::Max($lastSize, 0) / 1GB))
+            }
+        } else {
+            Write-Log -Level INFO -Message ("{0}: remote stat unreachable ({1} elapsed) -- link down? local push still running" -f $Label, $el)
         }
     }
     $proc.WaitForExit()
+    $took = ((Get-Date) - $started).ToString('mm\:ss')
+    Write-Log -Level INFO -Message ("push process exited (code {0}) after {1}; {2:n2} GB landed remote" -f $proc.ExitCode, $took, ([Math]::Max($lastSize, 0) / 1GB))
     if ($proc.ExitCode -ne 0) { throw "tar|ssh push failed (exit $($proc.ExitCode))" }
 }
 
@@ -193,14 +229,36 @@ function Test-RemoteArchive {
         [string]$RemoteFile,
         [long]$ExpectedEntries = -1
     )
-    $out = @(& ssh @SshArgs $Spec "tar -tzf '$RemoteFile' | wc -l && wc -c < '$RemoteFile'")
-    if ($LASTEXITCODE -ne 0 -or $out.Count -lt 2) {
-        throw "remote integrity check failed for $RemoteFile"
+    $rc = "tar -tzf '$RemoteFile' | wc -l && wc -c < '$RemoteFile'"
+    Write-Log -Level INFO -Message "verifying -> $RemoteFile (remote tar -tzf reads the whole stream)"
+    $job = Start-Job -ScriptBlock {
+        param($a, $s, $c)
+        & ssh @a $s $c
+        "SSH-EXIT:$LASTEXITCODE"
+    } -ArgumentList $SshArgs, $Spec, $rc
+    $t0 = Get-Date
+    while ($job.State -eq 'Running') {
+        Start-Sleep -Seconds 15
+        if ($job.State -eq 'Running') {
+            Write-Log -Level INFO -Message ("  still verifying... {0:n0}s elapsed" -f ((Get-Date) - $t0).TotalSeconds)
+        }
     }
-    $entries = [long]"$($out[0])".Trim(); $bytes = [long]"$($out[1])".Trim()
+    $raw = @(Receive-Job $job)
+    Remove-Job $job -Force
+    $exitLine = @($raw | Where-Object { "$_" -match '^SSH-EXIT:' })[-1]
+    $exit = if ($exitLine) { [int]("$exitLine" -replace '^SSH-EXIT:', '') } else { -1 }
+    $errs = @($raw | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } |
+              ForEach-Object { $_.Exception.Message })
+    $out  = @($raw | Where-Object { "$_" -match '^\d+$' })
+    if ($exit -ne 0 -or $out.Count -lt 2) {
+        $detail = if ($errs.Count -gt 0) { " ($($errs -join '; '))" } else { '' }
+        throw "remote integrity check failed for $RemoteFile$detail"
+    }
+    $entries = [long]$out[0].Trim(); $bytes = [long]$out[1].Trim()
     if ($ExpectedEntries -ge 0 -and $entries -lt $ExpectedEntries) {
         throw "archive lists $entries entries, expected >= $ExpectedEntries"
     }
+    Write-Log -Level INFO -Message ("  remote verify finished in {0:n0}s" -f ((Get-Date) - $t0).TotalSeconds)
     return @{ Entries = $entries; Bytes = $bytes }
 }
 
@@ -333,17 +391,34 @@ function Invoke-BackupPhase {
             $totalFiles += $chunks[$cn].Count
             $totalBytes += ($chunks[$cn] | Measure-Object -Property Length -Sum).Sum
         }
-        Write-Log -Level INFO -Message ("{0}: {1:n0} files, ~{2:n1} GB in {3} chunk(s)" -f $s.Path, $totalFiles, ($totalBytes / 1GB), $chunks.Count)
+        Write-Log -Level INFO -Message ("{0}: {1:n0} files, ~{2:n1} GB in {3} top-level chunk(s)" -f $s.Path, $totalFiles, ($totalBytes / 1GB), $chunks.Count)
+        # Sub-split oversized chunks into ~2 GB parts: Vault is 10 files /
+        # 10.5 GB -- one retry there would cost the whole chunk. A dropped
+        # part only re-sends ~2 GB (~8 min at 4 MB/s).
+        $maxPartBytes = 2GB
         foreach ($cn in ($chunks.Keys | Sort-Object)) {
-            $safe     = ($cn -replace '[^\w.-]', '_')
-            $listPath = Join-Path $env:TEMP "anni-backup-$leaf-$safe-$stamp.txt"
-            New-BackupFileList -Files $chunks[$cn] -ListPath $listPath
-            $listPaths["$leaf-$safe"] = $listPath
-            $pushes += @{
-                RemoteFile      = "$($r.Path)/$leaf-$safe-$stamp.tar.gz"
-                TarArgs         = "-czf - -C `"$($s.Path)`" -T `"$listPath`""
-                Label           = "$($s.Path)\$cn"
-                ExpectedEntries = [long]$chunks[$cn].Count
+            $parts = @(); $cur = @(); $curBytes = 0L
+            foreach ($f in $chunks[$cn]) {
+                if ($curBytes -ge $maxPartBytes -and $cur.Count -gt 0) { $parts += ,$cur; $cur = @(); $curBytes = 0L }
+                $cur += $f; $curBytes += $f.Length
+            }
+            if ($cur.Count -gt 0) { $parts += ,$cur }
+            for ($i = 0; $i -lt $parts.Count; $i++) {
+                $part     = $parts[$i]
+                $suffix   = if ($parts.Count -gt 1) { '{0}-{1:d2}' -f $cn, ($i + 1) } else { $cn }
+                $safe     = ($suffix -replace '[^\w.-]', '_')
+                $listPath = Join-Path $env:TEMP "anni-backup-$leaf-$safe-$stamp.txt"
+                New-BackupFileList -Files $part -ListPath $listPath
+                $listPaths["$leaf-$safe"] = $listPath
+                $partBytes = [long]($part | Measure-Object -Property Length -Sum).Sum
+                $pushes += @{
+                    RemoteFile      = "$($r.Path)/$leaf-$safe-$stamp.tar.gz"
+                    TarArgs         = "-czf - -C `"$($s.Path)`" -T `"$listPath`""
+                    Label           = "$($s.Path)\$suffix"
+                    ExpectedEntries = [long]$part.Count
+                    RawBytes        = $partBytes
+                }
+                Write-Log -Level INFO -Message ("  chunk {0,-14} {1,7:n0} files, ~{2:n2} GB -> {3}" -f $suffix, $part.Count, ($partBytes / 1GB), "$leaf-$safe-$stamp.tar.gz")
             }
         }
     }
@@ -357,8 +432,8 @@ function Invoke-BackupPhase {
             for ($attempt = 1; $attempt -le $maxTries -and -not $done; $attempt++) {
                 try {
                     Invoke-TarSshPush -SshPrefix $sshPre -RemoteFile $p.RemoteFile -TarArgs $p.TarArgs `
-                            -PollArgs (@($conn.SshArgs) + $spec) -Label $p.Label
-                    Write-Log -Level INFO -Message "verifying -> $($p.RemoteFile)"
+                            -PollArgs (@($conn.SshArgs) + $spec) -Label $p.Label `
+                            -ExpectedRawBytes ([long]$p.RawBytes)
                     $v = Test-RemoteArchive -SshArgs $conn.SshArgs -Spec $spec `
                             -RemoteFile $p.RemoteFile -ExpectedEntries $p.ExpectedEntries
                     $archives += [PSCustomObject]@{
