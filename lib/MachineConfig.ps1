@@ -62,7 +62,7 @@ function New-MachineConfigSkeleton {
         DevEnv      = [ordered]@{}
         Backup      = [ordered]@{
             LocalPath = ''
-            Remote    = [ordered]@{ Enabled = $false; User = ''; Host = ''; Path = '' }
+            Remote    = [ordered]@{ Enabled = $false; User = ''; Host = ''; Path = ''; KeyPath = '' }
         }
         Script      = [ordered]@{
             MinLogLevel = 'INFO'

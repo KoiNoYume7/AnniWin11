@@ -49,6 +49,7 @@
             User    = 'user'            # SSH user on the remote host
             Host    = 'myserver'        # Tailscale MagicDNS / IP
             Path    = 'backups/this-pc' # relative to remote $HOME
+            KeyPath = ''                # set by tools/Deploy-BackupKey.ps1
         }
     }
     Script      = @{

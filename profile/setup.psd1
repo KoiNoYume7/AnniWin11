@@ -33,6 +33,7 @@
             User    = 'akira'
             Host    = 'yme-04'            # Tailscale MagicDNS name
             Path    = 'backups/yme-02'
+            KeyPath = "$env:USERPROFILE\.ssh\id_ed25519_yme-04"   # tools/Deploy-BackupKey.ps1
         }
 
         # File-level backup: each source tree is streamed as tar.gz to Remote.

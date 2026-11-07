@@ -141,7 +141,7 @@ PowerShell data files are the declarative source of truth for a run:
 
 | File | Consumed by | Contents |
 |------|-------------|----------|
-| `setup.psd1` | Orchestrator + Backup phase | `Phases` toggles, `PhaseOrder`, `MinLogLevel`, `Backup.LocalPath`/`Remote`/`Sources` |
+| `setup.psd1` | Orchestrator + Backup phase | `Phases` toggles, `PhaseOrder`, `MinLogLevel`, `Backup.LocalPath`/`Remote`(`KeyPath`)/`Sources` |
 | `apps.psd1` | Phase.Apps | winget IDs by category (string or `@{Id;Args}`) |
 | `settings.psd1` | Phase.WinSettings | Human-friendly OS settings (`$null` = leave untouched) |
 | `debloat.psd1` | Phase.Debloat | AppX name patterns to remove + deprovision |
@@ -152,11 +152,30 @@ Unlike v1's `config/*.json` convention, the manifests are **committed** -- they
 are the reviewable source of truth, and `Phase.Backup` snapshots them into
 each backup.
 
+### Backup remote mechanics (`modules/Phase.Backup.ps1`)
+
+When `Backup.Remote.Enabled`, the phase streams `tar.gz` archives over SSH
+(`tar | ssh "cat > file"` via `cmd.exe` — PowerShell pipelines can corrupt
+binary stdout). Details that matter:
+
+- **Auth**: `Backup.Remote.KeyPath` is passed as `ssh -i` when set (deploy
+  once via `tools/Deploy-BackupKey.ps1`). A BatchMode probe runs first;
+  success pins `-o BatchMode=yes` so the run can never prompt (required for
+  unattended `-Yes` runs). Without key auth, a ControlMaster mux socket
+  keeps it to ONE password prompt per run.
+- **Verification**: after every push the archive is read back end-to-end
+  (`tar -tzf` full stream + `wc -c` bytes + entry count vs the local file
+  count). A truncated/corrupt upload fails the phase.
+- **Strict**: any failed push or failed verification fails the whole phase
+  after all archives are attempted — a partial backup never reports success.
+- **Manifest**: `backup-manifest-<stamp>.json` is pushed last so a restore
+  flow can enumerate the set before touching it.
+
 ### v2 libs (`lib/*.ps1`, dot-sourced, PS 5.1 + 7 compatible)
 
 | File | Role |
 |------|------|
-| `Log.ps1` | `Initialize-Log` / `Write-Log` / `Write-Section` / `Stop-Log`; leveled console + file (+ optional transcript) |
+| `Log.ps1` | Compatibility shim over `AnniLog.psm1`: `Initialize-/Write-/Stop-Log`, `Write-Section`; levels map STEP→INFO, OK→SUCCESS, WARN→WARNING |
 | `State.ps1` | `state.json` at repo root: `Get/ Save-SetupState`, `Test-/Set-PhaseComplete`, `Clear-SetupState` (gitignored) |
 | `Preflight.ps1` | `Show-PlanSection` (risk items in yellow), `Confirm-Preflight` gate, `Read-YesNo` (`abort` throws `AnniAbort`) |
 | `Elevation.ps1` | `Test-Admin`, `Register-/Unregister-ResumeTask` (logon scheduled task `AnniWin11-Resume`), `Request-Reboot` |

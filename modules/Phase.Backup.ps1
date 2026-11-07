@@ -26,6 +26,7 @@ function Get-BackupPlan {
         $r = $b.Remote
         $items += "remote target: $($r.User)@$($r.Host):$($r.Path)/  (tar.gz over SSH)"
         $items += 'push state export archive to remote'
+        $items += 'verify each remote archive (tar -tzf stream + byte/entry count)'
         foreach ($s in @($b.Sources) | Where-Object { $_ -and $_.Path }) {
             $items += "archive source $($s.Path) -> remote (excl: $($s.Exclude -join ', '))"
         }
@@ -71,33 +72,112 @@ function New-BackupFileList {
     [System.IO.File]::WriteAllLines($ListPath, [string[]]$paths, (New-Object System.Text.UTF8Encoding($false)))
 }
 
+function Get-BackupSshBase {
+    # Option set reused by every ssh call in this run:
+    #   -i <key>            when Backup.Remote.KeyPath is configured + on disk
+    #   ControlMaster mux   a password (if still needed) is asked ONCE per run
+    #   ConnectTimeout      unreachable hosts fail instead of hanging
+    param($Remote)
+    $opts = @()
+    if ($Remote.KeyPath) {
+        $kp = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath("$($Remote.KeyPath)")
+        if (Test-Path -LiteralPath $kp) { $opts += @('-i', $kp) }
+        else { Write-Log -Level WARN -Message "Backup.Remote.KeyPath not on disk: $kp" }
+    }
+    $sock = Join-Path $env:TEMP "anni-ssh-mux-$($Remote.Host)-22"
+    $opts += @('-o', 'ControlMaster=auto', '-o', "ControlPath=$sock",
+               '-o', 'ControlPersist=600', '-o', 'ConnectTimeout=10')
+    return $opts
+}
+
+function ConvertTo-CmdArgs {
+    # Quote each arg for embedding inside a cmd.exe /c line.
+    param([string[]]$Args)
+    ($Args | ForEach-Object { '"' + ($_ -replace '"', '""') + '"' }) -join ' '
+}
+
 function Invoke-BackupRemotePreflight {
     param($Remote)
     if (-not ($Remote.User -and $Remote.Host -and $Remote.Path)) {
-        throw 'Backup.Remote is enabled but User/Host/Path is incomplete -- check profile/setup.psd1.'
+        throw 'Backup.Remote is enabled but User/Host/Path is incomplete.'
     }
     $spec = "$($Remote.User)@$($Remote.Host)"
     if (-not (Test-NetConnection -ComputerName $Remote.Host -Port 22 -InformationLevel Quiet -WarningAction SilentlyContinue)) {
         throw "$($Remote.Host):22 unreachable -- is Tailscale up?"
     }
     Write-Log -Level OK -Message "$($Remote.Host):22 reachable"
-    & ssh $spec "mkdir -p '$($Remote.Path)' && df -h '$($Remote.Path)' | tail -1"
+
+    $base = Get-BackupSshBase -Remote $Remote
+
+    # If key auth already works, pin BatchMode: the run can never prompt --
+    # a hard requirement for unattended/fast mode.
+    & ssh @base -o BatchMode=yes $spec 'true' *> $null
+    if ($LASTEXITCODE -eq 0) {
+        $base += @('-o', 'BatchMode=yes')
+        Write-Log -Level OK -Message 'SSH key auth OK -- fully non-interactive'
+    } else {
+        Write-Log -Level WARN -Message 'SSH key auth failed -- password will be asked once (mux). Unattended runs need tools/Deploy-BackupKey.ps1'
+    }
+
+    & ssh @base $spec "mkdir -p '$($Remote.Path)' && df -h '$($Remote.Path)' | tail -1"
     if ($LASTEXITCODE -ne 0) { throw "SSH preflight failed for $spec (exit $LASTEXITCODE)" }
-    return $spec
+    return @{ Spec = $spec; SshArgs = $base }
 }
 
 function Invoke-TarSshPush {
     param(
-        [string]$Spec,
+        [string]$SshPrefix,
         [string]$RemoteFile,
         [string]$TarArgs
     )
     # cmd.exe pipeline, not PowerShell -- PS pipelines can corrupt binary data.
-    $cmdLine = "tar $TarArgs | ssh $Spec `"cat > '$RemoteFile'`""
-    Write-Log -Level STEP -Message "pushing -> $Spec`:$RemoteFile"
+    $cmdLine = "tar $TarArgs | ssh $SshPrefix `"cat > '$RemoteFile'`""
+    Write-Log -Level STEP -Message "pushing -> $RemoteFile"
     & cmd.exe /c $cmdLine
     if ($LASTEXITCODE -ne 0) { throw "tar|ssh push failed (exit $LASTEXITCODE)" }
-    & ssh $Spec "ls -lh '$RemoteFile'"
+}
+
+function Test-RemoteArchive {
+    # Prove the uploaded archive is complete, not just present: tar -tzf reads
+    # the WHOLE gzip stream, so truncation/corruption fails; then we report
+    # byte size + entry count (entries >= local file count expected).
+    param(
+        [string[]]$SshArgs,
+        [string]$Spec,
+        [string]$RemoteFile,
+        [long]$ExpectedEntries = -1
+    )
+    $out = @(& ssh @SshArgs $Spec "tar -tzf '$RemoteFile' | wc -l && wc -c < '$RemoteFile'")
+    if ($LASTEXITCODE -ne 0 -or $out.Count -lt 2) {
+        throw "remote integrity check failed for $RemoteFile"
+    }
+    $entries = [long]"$($out[0])".Trim(); $bytes = [long]"$($out[1])".Trim()
+    if ($ExpectedEntries -ge 0 -and $entries -lt $ExpectedEntries) {
+        throw "archive lists $entries entries, expected >= $ExpectedEntries"
+    }
+    return @{ Entries = $entries; Bytes = $bytes }
+}
+
+function Send-BackupManifest {
+    # Small JSON inventory of the backup set -- the future restore flow reads
+    # this to know what exists before touching anything.
+    param(
+        [string]$SshPrefix, [string]$RemoteDir, [string]$Stamp,
+        [object[]]$Archives
+    )
+    $json = [PSCustomObject]@{
+        createdAt = (Get-Date).ToString('o')
+        machine   = $env:COMPUTERNAME
+        user      = $env:USERNAME
+        archives  = @($Archives)
+    } | ConvertTo-Json -Depth 5
+    $tmp = Join-Path $env:TEMP "anni-backup-manifest-$Stamp.json"
+    [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    $remoteFile = "$RemoteDir/backup-manifest-$Stamp.json"
+    & cmd.exe /c "ssh $SshPrefix `"cat > '$remoteFile'`" < `"$tmp`""
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    if ($LASTEXITCODE -ne 0) { Write-Log -Level WARN -Message "manifest upload failed (non-fatal): $remoteFile" }
+    else { Write-Log -Level OK -Message "manifest -> $remoteFile" }
 }
 
 # --- phase entry point ---------------------------------------------------------
@@ -110,7 +190,9 @@ function Invoke-BackupPhase {
     $repoRoot = Split-Path -Parent $PSScriptRoot
     $b        = $Manifest.Backup
     $stamp    = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $dest     = Join-Path $b.LocalPath "backup-$stamp"
+    # Path::Combine, not Join-Path: Join-Path resolves the drive and would
+    # throw on a missing/absent LocalPath even in -DryRun.
+    $dest     = [System.IO.Path]::Combine($b.LocalPath, "backup-$stamp")
 
     if ($DryRun) {
         Write-Log -Level WARN -Message "[dry-run] would export state to $dest"
@@ -170,20 +252,23 @@ function Invoke-BackupPhase {
         Write-Log -Level WARN -Message "Local export to $($b.LocalPath) failed: $($_.Exception.Message) -- continuing."
     }
 
-    # --- 2. remote archive push ------------------------------------------------
+    # --- 2. remote archive push + verify ---------------------------------------
     if (-not $b.Remote.Enabled) { return }
 
-    $r    = $b.Remote
-    $spec = Invoke-BackupRemotePreflight -Remote $r   # throws on failure
+    $r      = $b.Remote
+    $conn   = Invoke-BackupRemotePreflight -Remote $r   # throws on failure
+    $spec   = $conn.Spec
+    $sshPre = ConvertTo-CmdArgs (@($conn.SshArgs) + $spec)
 
     $pushes = @()
 
     # 2a. the state export itself, when it was written
     if ($localOk) {
         $pushes += @{
-            RemoteFile = "$($r.Path)/state-export-$stamp.tar.gz"
-            TarArgs    = "-czf - -C `"$($b.LocalPath)`" `"backup-$stamp`""
-            Label      = 'state export'
+            RemoteFile      = "$($r.Path)/state-export-$stamp.tar.gz"
+            TarArgs         = "-czf - -C `"$($b.LocalPath)`" `"backup-$stamp`""
+            Label           = 'state export'
+            ExpectedEntries = -1
         }
     }
 
@@ -202,19 +287,31 @@ function Invoke-BackupPhase {
         $listPaths[$leaf] = $listPath
         Write-Log -Level INFO -Message ("{0}: {1:n0} files, ~{2:n1} GB queued" -f $s.Path, $files.Count, ($bytes / 1GB))
         $pushes += @{
-            RemoteFile = "$($r.Path)/$leaf-$stamp.tar.gz"
-            TarArgs    = "-czf - -C `"$($s.Path)`" -T `"$listPath`""
-            Label      = $s.Path
+            RemoteFile      = "$($r.Path)/$leaf-$stamp.tar.gz"
+            TarArgs         = "-czf - -C `"$($s.Path)`" -T `"$listPath`""
+            Label           = $s.Path
+            ExpectedEntries = [long]$files.Count
         }
     }
 
-    $ok = 0
+    $failures = @()
+    $archives = @()
     try {
         foreach ($p in $pushes) {
             try {
-                Invoke-TarSshPush -Spec $spec -RemoteFile $p.RemoteFile -TarArgs $p.TarArgs
-                $ok++
+                Invoke-TarSshPush -SshPrefix $sshPre -RemoteFile $p.RemoteFile -TarArgs $p.TarArgs
+                $v = Test-RemoteArchive -SshArgs $conn.SshArgs -Spec $spec `
+                        -RemoteFile $p.RemoteFile -ExpectedEntries $p.ExpectedEntries
+                $archives += [PSCustomObject]@{
+                    file     = (Split-Path $p.RemoteFile -Leaf)
+                    source   = $p.Label
+                    bytes    = $v.Bytes
+                    entries  = $v.Entries
+                    verified = $true
+                }
+                Write-Log -Level OK -Message ("verified: {0}  ({1:n0} entries, {2:n1} MB)" -f $p.RemoteFile, $v.Entries, ($v.Bytes / 1MB))
             } catch {
+                $failures += "$($p.Label): $($_.Exception.Message)"
                 Write-Log -Level WARN -Message "push failed for $($p.Label): $($_.Exception.Message)"
             }
         }
@@ -224,10 +321,13 @@ function Invoke-BackupPhase {
         }
     }
 
-    if ($pushes.Count -gt 0 -and $ok -eq 0) {
-        throw 'Remote backup enabled but every push failed.'
+    if ($archives.Count -gt 0) {
+        Send-BackupManifest -SshPrefix $sshPre -RemoteDir $r.Path -Stamp $stamp -Archives $archives
+    }
+    if ($failures.Count -gt 0) {
+        throw "Backup incomplete -- $($failures.Count) of $($pushes.Count) archives failed: $($failures -join ' | ')"
     }
     if ($pushes.Count -gt 0) {
-        Write-Log -Level OK -Message "Remote backup complete ($ok/$($pushes.Count) archives): $spec`:$($r.Path)/"
+        Write-Log -Level OK -Message "Remote backup complete + verified ($($archives.Count) archives): $spec`:$($r.Path)/"
     }
 }
