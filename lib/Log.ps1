@@ -39,7 +39,9 @@ function Initialize-Log {
         New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
     }
 
-    Import-Module (Join-Path $PSScriptRoot 'AnniLog.psm1') -Force
+    # -Verbose:$false: when the run is in verbose mode we want OUR DEBUG lines,
+    # not PowerShell's "Loading module / Exporting function" import chatter.
+    Import-Module (Join-Path $PSScriptRoot 'AnniLog.psm1') -Force -Verbose:$false
 
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $script:AnniLogFile = Join-Path $LogDir "anni-$stamp.log"

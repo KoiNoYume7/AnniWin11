@@ -12,6 +12,7 @@
 #    pwsh -File AnniWin11.ps1 -Verify          stamp config verified + marker
 #    pwsh -File AnniWin11.ps1 -DryRun          preview phases
 #    pwsh -File AnniWin11.ps1 -Only Backup     run one phase
+#    pwsh -File AnniWin11.ps1 -LocalOnly       backup without touching the server
 #    pwsh -File AnniWin11.ps1 -Yes             unattended (requires verified)
 #
 #  -Yes is the fast-mode gate: it is honoured ONLY when the config's
@@ -26,11 +27,18 @@ param(
     [string[]]$Only,
     [switch]$Status,
     [switch]$Verify,
-    [switch]$Convert
+    [switch]$Convert,
+    [switch]$LocalOnly   # Backup phase: skip ALL server contact (config snapshot only)
 )
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
+
+# Invariant culture for the whole run: the TUI is English, and the machine's
+# own culture renders '{0:n0}' with apostrophe thousands separators
+# (11'055 files) and localized decimals. Invariant gives clean "11,055" /
+# "4.06" everywhere without per-format-string surgery.
+[System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::InvariantCulture
 
 # --- Load libraries + phase modules ----------------------------------------
 . (Join-Path $root 'lib\Log.ps1')
@@ -43,8 +51,12 @@ $root = $PSScriptRoot
 Get-ChildItem (Join-Path $root 'modules') -Filter 'Phase.*.ps1' -ErrorAction SilentlyContinue |
     ForEach-Object { . $_.FullName }
 
-Initialize-Log -LogDir (Join-Path $root 'logs') -MinLevel 'INFO' -Transcript
+# -Verbose (a CmdletBinding common parameter, forwarded by anni.bat/bootstrap)
+# drops the log threshold to DEBUG so the push layer emits its per-poll detail.
+$minLevel = if ($VerbosePreference -ne 'SilentlyContinue') { 'DEBUG' } else { 'INFO' }
+Initialize-Log -LogDir (Join-Path $root 'logs') -MinLevel $minLevel -Transcript
 Write-Section 'AnniWin11 :: converged orchestrator'
+if ($minLevel -eq 'DEBUG') { Write-Log -Level DEBUG -Message 'verbose logging enabled (DEBUG threshold)' }
 
 # --- Load (or generate) the machine config ---------------------------------
 $cfgPath = Get-MachineConfigPath -Root $root
@@ -132,9 +144,16 @@ function Get-PhaseManifest {
         'Debloat'     { return $Config.Debloat }
         'DevEnv'      { return $Config.DevEnv }
         'Accounts'    { return $Config.Accounts }
-        'Backup'      { return @{ Backup = @{
+        'Backup'      {
+                        # -LocalOnly forces the remote off for this run without
+                        # touching machine.psd1 (which is hash-verified): clone
+                        # the Remote block and flip Enabled, so preflight, the
+                        # push, and every SSH probe are skipped entirely.
+                        $remote = @{} + $Config.Backup.Remote
+                        if ($LocalOnly) { $remote.Enabled = $false }
+                        return @{ Backup = @{
                             LocalPath = $Config.Backup.LocalPath
-                            Remote    = $Config.Backup.Remote
+                            Remote    = $remote
                             Sources   = $Config.Sources } } }
         default       { return $null }
     }
@@ -153,6 +172,7 @@ if ($enabled.Count -eq 0) {
     Write-Log -Level WARN -Message 'No phases enabled. Nothing to do.'
     Stop-Log; exit 0
 }
+if ($LocalOnly) { Write-Log -Level INFO -Message '-LocalOnly: Backup will not contact the server (local config snapshot only; C:\MyFolder is NOT pushed offsite).' }
 
 $statePath = Join-Path $root 'state.json'
 $state = Get-SetupState -Path $statePath

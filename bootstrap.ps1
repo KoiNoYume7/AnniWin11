@@ -19,6 +19,7 @@ param(
     [switch]$Status,
     [switch]$Verify,
     [switch]$Convert,
+    [switch]$LocalOnly,
     [string]$Orchestrator = 'Invoke-Setup.ps1'
 )
 
@@ -99,9 +100,13 @@ if ($DryRun) { $fwd += '-DryRun' }
 if ($Resume) { $fwd += '-Resume' }
 if ($Yes)    { $fwd += '-Yes' }
 if ($Only -and $Only.Count -gt 0) { $fwd += '-Only'; $fwd += $Only }
-if ($Status)  { $fwd += '-Status' }
-if ($Verify)  { $fwd += '-Verify' }
-if ($Convert) { $fwd += '-Convert' }
+if ($Status)   { $fwd += '-Status' }
+if ($Verify)   { $fwd += '-Verify' }
+if ($Convert)  { $fwd += '-Convert' }
+if ($LocalOnly){ $fwd += '-LocalOnly' }
+# -Verbose is a CmdletBinding common parameter (no explicit param needed);
+# forward it so the orchestrator's DEBUG logging turns on end-to-end.
+if ($VerbosePreference -ne 'SilentlyContinue') { $fwd += '-Verbose' }
 
 Write-Section 'Handing off to orchestrator (pwsh 7)'
 Stop-Log   # child process starts its own transcript

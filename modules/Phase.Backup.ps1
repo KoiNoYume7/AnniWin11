@@ -227,54 +227,93 @@ function Invoke-TarSshPush {
         [string[]]$SshArgs,          # ssh argv (auth opts) for remote stat
         [string]$Spec,
         [string]$Label,
-        [long]$ExpectedRawBytes = 0  # uncompressed hint for context lines
+        [long]$ExpectedRawBytes = 0, # uncompressed hint for context lines
+        # Overall-run context so the live line shows "chunk 3/6, 2.5/15.1 GB"
+        # instead of only this chunk's own numbers -- the thing that tells you
+        # a one-hour transfer is actually advancing.
+        [int]$Index           = 0,
+        [int]$Count           = 0,
+        [long]$OverallDoneRaw = 0,
+        [long]$OverallTotalRaw = 0
     )
     # cmd.exe pipeline, not PowerShell -- PS pipelines can corrupt binary data.
-    $cmdLine = "tar $TarArgs | ssh $SshPrefix `"cat > '$RemoteFile'`""
+    # tar's stderr goes to a temp file (not the console): on a live tree tar
+    # prints a line per vanished source file, which would otherwise shred the
+    # in-place status line. We summarise the file after the push instead.
+    $tarErr  = Join-Path $env:TEMP ("anni-tarerr-" + [guid]::NewGuid().ToString('N') + ".log")
+    $cmdLine = "tar $TarArgs 2>`"$tarErr`" | ssh $SshPrefix `"cat > '$RemoteFile'`""
     $ctx = if ($ExpectedRawBytes -gt 0) { " (~{0:n2} GB raw)" -f ($ExpectedRawBytes / 1GB) } else { '' }
-    Write-Log -Level STEP -Message "pushing -> $RemoteFile$ctx"
-    Write-Log -Level INFO -Message "pipeline: $cmdLine"
-    # Start-Process keeps tar stderr on the console; we poll the remote file
-    # size so a multi-GB push has a visible heartbeat instead of silence.
+    $pos = if ($Count -gt 0) { "[$Index/$Count] " } else { '' }
+    Write-Log -Level STEP -Message "pushing $pos-> $RemoteFile$ctx"
+    Write-Log -Level DEBUG -Message "pipeline: $cmdLine"
+    # Poll the remote file size so a multi-GB push has a visible heartbeat.
     $proc = Start-Process -FilePath cmd.exe -ArgumentList '/c', $cmdLine -NoNewWindow -PassThru
-    Write-Log -Level INFO -Message ("push process started (pid {0}); polling every 10s; status line: {1}" -f $proc.Id, $(if ([Console]::IsOutputRedirected) { 'appended (stdout redirected)' } else { 'in-place' }))
-    $pollSec    = 10
+    Write-Log -Level DEBUG -Message ("push process started (pid {0}); remote probe every 10s; status line: {1}" -f $proc.Id, $(if ([Console]::IsOutputRedirected) { 'appended (stdout redirected)' } else { 'in-place, 1s tick' }))
+
+    # Overall suffix is constant for this chunk; completed-chunk granularity.
+    $overall = if ($OverallTotalRaw -gt 0) {
+        "  |  overall {0:n1}/{1:n1} GB" -f ($OverallDoneRaw / 1GB), ($OverallTotalRaw / 1GB)
+    } else { '' }
+
+    $pollEvery  = 10            # seconds between remote stat probes
+    $spin       = '|/-\'
+    $tick       = 0
     $lastSize   = -1L
+    $rate       = 0.0           # MB/s from the last observed growth window
     $lastGrowth = Get-Date
     $started    = Get-Date
     $maxStall   = 0
-    Write-StatusLine ("  {0}  |  connecting + streaming..." -f $Label)
+
+    # Decoupled display: tick the line every 1s (so it visibly moves and never
+    # looks frozen) but only touch the network on the 10s probe. Fewer SSH
+    # connections competing with the upload, livelier line.
     while (-not $proc.HasExited) {
-        Start-Sleep -Seconds $pollSec
+        Start-Sleep -Seconds 1
+        $tick++
         $now = Get-Date
         $el  = ($now - $started).ToString('mm\:ss')
-        $r   = Invoke-SshCommand -SshArgs $SshArgs -Spec $Spec -RemoteCommand "stat -c%s '$RemoteFile'" -TimeoutSec 15
-        $sz  = if (-not $r.TimedOut -and $r.Exit -eq 0 -and $r.Output) { "$($r.Output[0])" } else { '' }
-        if ("$sz" -match '^\d+$') {
-            $bytes = [long]"$sz"
-            if ($bytes -gt $lastSize) {
-                if ($maxStall -ge 60) {
-                    Clear-StatusLine
-                    Write-Log -Level INFO -Message ("{0}: recovered after {1}s stall" -f $Label, $maxStall)
-                }
-                $maxStall   = 0
-                $gap        = [Math]::Max(($now - $lastGrowth).TotalSeconds, 1)
-                $rate       = ($bytes - [Math]::Max($lastSize, 0)) / $gap / 1MB
-                $lastSize   = $bytes
-                $lastGrowth = $now
-                Write-StatusLine ("  {0}  |  {1:n2} GB pushed  |  {2:n1} MB/s  |  {3} elapsed" -f $Label, ($bytes / 1GB), $rate, $el)
-            } else {
-                $stalled  = [int]($now - $lastGrowth).TotalSeconds
-                $maxStall = [Math]::Max($maxStall, $stalled)
-                if ($stalled -ge 30) {
-                    Write-StatusLine ("  {0}  |  holding {1:n2} GB  |  STALLED {2}s  |  keepalive/kill ~240s" -f $Label, ([Math]::Max($lastSize, 0) / 1GB), $stalled)
+        $sp  = $spin[$tick % $spin.Length]
+
+        if ($tick % $pollEvery -eq 0) {
+            $r  = Invoke-SshCommand -SshArgs $SshArgs -Spec $Spec -RemoteCommand "stat -c%s '$RemoteFile'" -TimeoutSec 15
+            $sz = if (-not $r.TimedOut -and $r.Exit -eq 0 -and $r.Output) { "$($r.Output[0])" } else { '' }
+            Write-Log -Level DEBUG -Message ("{0}: probe -> {1}" -f $Label, $(if ($sz) { "$sz bytes" } elseif ($r.TimedOut) { 'timed out' } else { "no size (exit $($r.Exit))" }))
+            if ("$sz" -match '^\d+$') {
+                $bytes = [long]"$sz"
+                if ($bytes -gt $lastSize) {
+                    if ($maxStall -ge 60) {
+                        Clear-StatusLine
+                        Write-Log -Level INFO -Message ("{0}: recovered after {1}s stall" -f $Label, $maxStall)
+                    }
+                    $maxStall   = 0
+                    $gap        = [Math]::Max(($now - $lastGrowth).TotalSeconds, 1)
+                    $rate       = ($bytes - [Math]::Max($lastSize, 0)) / $gap / 1MB
+                    $lastSize   = $bytes
+                    $lastGrowth = $now
                 } else {
-                    Write-StatusLine ("  {0}  |  {1:n2} GB pushed  |  -- MB/s  |  {2} elapsed" -f $Label, ([Math]::Max($lastSize, 0) / 1GB), $el)
+                    $maxStall = [Math]::Max($maxStall, [int]($now - $lastGrowth).TotalSeconds)
                 }
             }
-        } else {
-            Write-StatusLine ("  {0}  |  remote stat unreachable  |  {1} elapsed  |  push still running" -f $Label, $el)
         }
+
+        # Build the line every tick from the latest known numbers.
+        if ($lastSize -le 0) {
+            # No bytes on the remote yet: tar is still scanning + compressing
+            # and buffering before the first flush. This is NORMAL at the start
+            # of every chunk (text/code can take 20-40s) -- say so, don't cry
+            # "unreachable" and make a healthy push look dead.
+            $waited = [int]($now - $started).TotalSeconds
+            Write-StatusLine ("  {0}{1} {2}  |  compressing + buffering ({3}s, no bytes flushed yet)  |  {4} elapsed{5}" -f $pos, $sp, $Label, $waited, $el, $overall)
+        } else {
+            $stalled = [int]($now - $lastGrowth).TotalSeconds
+            if ($stalled -ge 30) {
+                Write-StatusLine ("  {0}{1} {2}  |  holding {3:n2} GB  |  STALLED {4}s (auto-kill ~240s)  |  {5} elapsed{6}" -f $pos, $sp, $Label, ($lastSize / 1GB), $stalled, $el, $overall)
+            } else {
+                $rateStr = if ($rate -gt 0) { "{0:n1} MB/s" -f $rate } else { '-- MB/s' }
+                Write-StatusLine ("  {0}{1} {2}  |  {3:n2} GB sent  |  {4}  |  {5} elapsed{6}" -f $pos, $sp, $Label, ($lastSize / 1GB), $rateStr, $el, $overall)
+            }
+        }
+
         # Backstop kill: if the session never established (pre-auth stall the
         # keepalives can't cover), the remote file stays at 0 bytes and the
         # local ssh can hang forever. Give growth a hard ceiling.
@@ -282,20 +321,44 @@ function Invoke-TarSshPush {
             Clear-StatusLine
             Write-Log -Level WARN -Message ("{0}: no remote bytes after 240s -- killing stalled push process" -f $Label)
             try { $proc.Kill() } catch {}
+            Remove-Item -LiteralPath $tarErr -Force -ErrorAction SilentlyContinue
             throw "push stalled before first byte -- link dead"
         }
     }
     $proc.WaitForExit()
     Clear-StatusLine
     $took = ((Get-Date) - $started).ToString('mm\:ss')
-    Write-Log -Level INFO -Message ("push process exited (code {0}) after {1}; {2:n2} GB landed remote" -f $proc.ExitCode, $took, ([Math]::Max($lastSize, 0) / 1GB))
+    if ($lastSize -gt 0) {
+        Write-Log -Level INFO -Message ("push exited (code {0}) after {1}; {2:n2} GB landed remote (confirmed at verify)" -f $proc.ExitCode, $took, ($lastSize / 1GB))
+    } else {
+        # Small/fast archives finish before the first 10s probe -- that's fine,
+        # verify reports the real size next.
+        Write-Log -Level INFO -Message ("push exited (code {0}) after {1}; size confirmed at verify" -f $proc.ExitCode, $took)
+    }
+
+    # Summarise tar's stderr: on a live tree it's one "vanished/couldn't stat"
+    # line per source file that disappeared between scan and read -- benign
+    # (verify re-counts what actually made it in). Collapse to a count + a
+    # sample; dump the lot only in verbose. Real tar failures still surface
+    # here AND fail the integrity check in Test-RemoteArchive.
+    $tarWarnings = @(Get-Content -LiteralPath $tarErr -ErrorAction SilentlyContinue |
+                     Where-Object { $_ -and $_ -notmatch 'Error exit delayed' })
+    if ($tarWarnings.Count -gt 0) {
+        $sample = ($tarWarnings[0] -replace '^tar:\s*', '').Trim()
+        Write-Log -Level WARN -Message ("{0}: tar reported {1} source warning(s) (e.g. '{2}') -- usually files that vanished mid-archive; archive integrity is checked next" -f $Label, $tarWarnings.Count, $sample)
+        foreach ($w in $tarWarnings) { Write-Log -Level DEBUG -Message "  tar: $w" }
+    }
+    Remove-Item -LiteralPath $tarErr -Force -ErrorAction SilentlyContinue
+
     if ($proc.ExitCode -ne 0) { throw "tar|ssh push failed (exit $($proc.ExitCode))" }
 }
 
 function Test-RemoteArchive {
     # Prove the uploaded archive is complete, not just present: tar -tzf reads
-    # the WHOLE gzip stream, so truncation/corruption fails; then we report
-    # byte size + entry count (entries >= local file count expected).
+    # the WHOLE gzip stream remotely, and we capture tar's REAL exit code, so a
+    # truncated/corrupt upload fails here. The entry count is informational --
+    # a count below the pre-scan means source files vanished mid-archive (live
+    # tree), which is warned, not failed, unless it's a gross (>50%) shortfall.
     param(
         [string[]]$SshArgs,
         [string]$Spec,
@@ -305,7 +368,17 @@ function Test-RemoteArchive {
     # --warning=no-unknown-keyword: Windows bsdtar writes PAX headers
     # (SCHILY.fflags) that make GNU tar warn on every entry -- thousands of
     # stderr lines that are pure noise and, under EAP=Stop, fatal.
-    $rc = "tar --warning=no-unknown-keyword -tzf '$RemoteFile' | wc -l && wc -c < '$RemoteFile'"
+    #
+    # tar -tzf reads the WHOLE gzip stream, so truncation/corruption makes it
+    # exit non-zero -- but we must SEE that exit. The old form
+    #   tar -tzf F | wc -l && wc -c < F
+    # reported wc's exit (always 0), hiding a truncated upload; the entry count
+    # was then the only truncation signal, which also (wrongly) failed backups
+    # when a few source files vanished mid-archive on a live tree. Instead:
+    # list to a temp file in ONE pass, capture tar's real exit as TAR:$?, then
+    # cheap counts (wc -c on a regular file is an fstat, not a second read).
+    $tmp = '/tmp/anni-verify.$$'   # single-quoted: literal $$ (remote shell PID)
+    $rc  = "tar --warning=no-unknown-keyword -tzf '$RemoteFile' >$tmp 2>/dev/null; echo TAR:`$?; wc -l <$tmp; wc -c <'$RemoteFile'; rm -f $tmp"
     Write-Log -Level INFO -Message "verifying -> $RemoteFile (remote tar -tzf reads the whole stream)"
     $job = Start-Job -ScriptBlock {
         param($a, $s, $c)
@@ -314,17 +387,24 @@ function Test-RemoteArchive {
         & ssh @a $s $c 2>&1
         "SSH-EXIT:$LASTEXITCODE"
     } -ArgumentList $SshArgs, $Spec, $rc
-    $t0 = Get-Date
+    $t0   = Get-Date
+    $spin = '|/-\'
+    $tick = 0
     while ($job.State -eq 'Running') {
-        Start-Sleep -Seconds 15
+        Start-Sleep -Seconds 1
+        $tick++
+        $elapsed = ((Get-Date) - $t0).TotalSeconds
         if ($job.State -eq 'Running') {
-            Write-StatusLine ("  verifying remote archive... {0:n0}s elapsed" -f ((Get-Date) - $t0).TotalSeconds)
+            Write-StatusLine ("  {0} verifying {1} ... {2:n0}s (reading whole gzip stream)" -f $spin[$tick % $spin.Length], (Split-Path $RemoteFile -Leaf), $elapsed)
         }
-        if (((Get-Date) - $t0).TotalSeconds -gt 300) {
+        # 600s ceiling: a 10 GB archive on the Pi already reads in ~256s, so
+        # 300s risked false-failing a good archive on a slow decompress. This
+        # is only a dead-link backstop, not a performance target.
+        if ($elapsed -gt 600) {
             Clear-StatusLine
             Stop-Job $job
             Remove-Job $job -Force
-            throw "remote verify timed out after 300s for $RemoteFile -- link dead"
+            throw "remote verify timed out after 600s for $RemoteFile -- link dead"
         }
     }
     Clear-StatusLine
@@ -332,16 +412,30 @@ function Test-RemoteArchive {
     Remove-Job $job -Force
     $exitLine = @($raw | Where-Object { "$_" -match '^SSH-EXIT:' })[-1]
     $exit = if ($exitLine) { [int]("$exitLine" -replace '^SSH-EXIT:', '') } else { -1 }
+    $tarLine = @($raw | Where-Object { "$_" -match '^TAR:' })[-1]
+    $tarExit = if ($tarLine) { [int]("$tarLine" -replace '^TAR:', '') } else { -1 }
     $errs = @($raw | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } |
               ForEach-Object { $_.Exception.Message })
     $out  = @($raw | Where-Object { "$_" -match '^\d+$' })
-    if ($exit -ne 0 -or $out.Count -lt 2) {
+    # Integrity gate: ssh must have run (SSH-EXIT 0) AND tar must have read the
+    # whole gzip without error (TAR 0). A truncated/corrupt upload fails here.
+    if ($exit -ne 0 -or $tarExit -ne 0 -or $out.Count -lt 2) {
         $detail = if ($errs.Count -gt 0) { " ($($errs -join '; '))" } else { '' }
-        throw "remote integrity check failed for $RemoteFile$detail"
+        throw "remote integrity check failed for $RemoteFile (ssh=$exit tar=$tarExit)$detail"
     }
     $entries = [long]$out[0].Trim(); $bytes = [long]$out[1].Trim()
+    # The stream verified intact above. A count below the pre-scan is NOT
+    # corruption -- it means source files vanished between scan and tar's read
+    # (normal on a live tree: build output, logs, or this tool's own run
+    # writing under the source root). Warn, don't fail... unless the shortfall
+    # is gross (>50%), which means the source changed drastically / wrong dir,
+    # and the archive, though valid, isn't a backup worth trusting.
     if ($ExpectedEntries -ge 0 -and $entries -lt $ExpectedEntries) {
-        throw "archive lists $entries entries, expected >= $ExpectedEntries"
+        $missing = $ExpectedEntries - $entries
+        if ($entries -lt [long][Math]::Floor($ExpectedEntries * 0.5)) {
+            throw "archive lists $entries entries, scanned $ExpectedEntries ($missing missing, >50% short) -- source changed drastically; not trusting this archive"
+        }
+        Write-Log -Level WARN -Message ("  {0}: {1:n0} entries archived, {2:n0} scanned ({3:n0} source file(s) vanished during archiving -- stream verified intact)" -f (Split-Path $RemoteFile -Leaf), $entries, $ExpectedEntries, $missing)
     }
     Write-Log -Level INFO -Message ("  remote verify finished in {0:n0}s" -f ((Get-Date) - $t0).TotalSeconds)
     return @{ Entries = $entries; Bytes = $bytes }
@@ -445,8 +539,22 @@ function Invoke-BackupPhase {
     # --- 2. remote archive push + verify ---------------------------------------
     if (-not $b.Remote.Enabled) { return }
 
-    $r      = $b.Remote
-    $conn   = Invoke-BackupRemotePreflight -Remote $r   # throws on failure
+    $r = $b.Remote
+    # Server optional: an unreachable/failed remote is a LOUD warning, not a
+    # crash. The local config snapshot already succeeded; we just can't push
+    # offsite right now. The run finishes 0 so a flaky server never aborts it --
+    # but the warning makes it unmistakable that C:\MyFolder did NOT go offsite.
+    try {
+        $conn = Invoke-BackupRemotePreflight -Remote $r   # throws on failure
+    } catch {
+        Write-Log -Level WARN -Message '=================================================================='
+        Write-Log -Level WARN -Message "REMOTE BACKUP SKIPPED -- server not reachable: $($_.Exception.Message)"
+        Write-Log -Level WARN -Message "  C:\MyFolder was NOT pushed offsite. Only the local config snapshot"
+        Write-Log -Level WARN -Message "  was saved: $dest"
+        Write-Log -Level WARN -Message '  Re-run the Backup phase once the server is back to push your data.'
+        Write-Log -Level WARN -Message '=================================================================='
+        return
+    }
     $spec   = $conn.Spec
     $sshPre = ConvertTo-CmdArgs (@($conn.SshArgs) + $spec)
 
@@ -504,6 +612,12 @@ function Invoke-BackupPhase {
                     RawBytes        = $partBytes
                 }
                 Write-Log -Level INFO -Message ("  chunk {0,-14} {1,7:n0} files, ~{2:n2} GB -> {3}" -f $suffix, $part.Count, ($partBytes / 1GB), "$leaf-$safe-$stamp.tar.gz")
+                # A part over the cap means a few very large files that can't be
+                # sub-split (tar -T is file-granular). Set expectations: it's a
+                # long single stream and a mid-transfer link drop re-sends it whole.
+                if ($partBytes -gt [long]($maxPartBytes * 1.5)) {
+                    Write-Log -Level WARN -Message ("  {0} is {1:n2} GB in one archive ({2} large file(s), not sub-splittable) -- long single push, re-sent whole on a drop" -f $suffix, ($partBytes / 1GB), $part.Count)
+                }
             }
         }
     }
@@ -511,8 +625,12 @@ function Invoke-BackupPhase {
     $failures = @()
     $archives = @()
     $maxTries = 3
+    $overallTotalRaw = [long](@($pushes | ForEach-Object { [long]$_.RawBytes }) | Measure-Object -Sum).Sum
+    $overallDoneRaw  = 0L
+    $idx = 0
     try {
         foreach ($p in $pushes) {
+            $idx++
             $done = $false
             for ($attempt = 1; $attempt -le $maxTries -and -not $done; $attempt++) {
                 try {
@@ -534,7 +652,9 @@ function Invoke-BackupPhase {
                     if (-not $v) {
                         Invoke-TarSshPush -SshPrefix $sshPre -RemoteFile $p.RemoteFile -TarArgs $p.TarArgs `
                                 -SshArgs $conn.SshArgs -Spec $spec -Label $p.Label `
-                                -ExpectedRawBytes ([long]$p.RawBytes)
+                                -ExpectedRawBytes ([long]$p.RawBytes) `
+                                -Index $idx -Count $pushes.Count `
+                                -OverallDoneRaw $overallDoneRaw -OverallTotalRaw $overallTotalRaw
                         $v = Test-RemoteArchive -SshArgs $conn.SshArgs -Spec $spec `
                                 -RemoteFile $p.RemoteFile -ExpectedEntries $p.ExpectedEntries
                     }
@@ -545,7 +665,8 @@ function Invoke-BackupPhase {
                         entries  = $v.Entries
                         verified = $true
                     }
-                    Write-Log -Level OK -Message ("verified: {0}  ({1:n0} entries, {2:n1} MB)" -f $p.RemoteFile, $v.Entries, ($v.Bytes / 1MB))
+                    Write-Log -Level OK -Message ("verified {0}/{1}: {2}  ({3:n0} entries, {4:n1} MB on remote)" -f $idx, $pushes.Count, (Split-Path $p.RemoteFile -Leaf), $v.Entries, ($v.Bytes / 1MB))
+                    $overallDoneRaw += [long]$p.RawBytes
                     $done = $true
                 } catch {
                     if ($attempt -lt $maxTries) {
