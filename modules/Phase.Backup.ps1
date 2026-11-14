@@ -451,14 +451,16 @@ function Invoke-TarLocalPush {
     # no remote stat -- the target file itself is the progress signal.
     param(
         [string]$LocalFile,
-        [string]$TarArgs,            # -czf "<file>" -C "<root>" -T "<list>"
+        [string]$TarArgs,            # -czf - -C "<root>" -T "<list>" (stdout)
         [string]$Label,
         [long]$ExpectedRawBytes = 0,
         [int]$Index = 0, [int]$Count = 0,
         [long]$OverallDoneRaw = 0, [long]$OverallTotalRaw = 0
     )
     $tarErr  = Join-Path $env:TEMP ("anni-tarerr-" + [guid]::NewGuid().ToString('N') + ".log")
-    $cmdLine = "tar $TarArgs 2>`"$tarErr`""
+    # stdout redirect, not -f "D:\file": the drive letter would be parsed as
+    # an rmt host and --force-local is missing on older System32 bsdtar.
+    $cmdLine = "tar $TarArgs 2>`"$tarErr`" > `"$LocalFile`""
     $ctx = if ($ExpectedRawBytes -gt 0) { " (~{0:n2} GB raw)" -f ($ExpectedRawBytes / 1GB) } else { '' }
     $pos = if ($Count -gt 0) { "[$Index/$Count] " } else { '' }
     Write-Log -Level STEP -Message "archiving $pos-> $LocalFile$ctx"
@@ -530,10 +532,14 @@ function Test-LocalArchive {
     $job = Start-Job -ScriptBlock {
         param($f)
         $PSNativeCommandUseErrorActionPreference = $false
-        # --force-local: 'D:\file' would otherwise be parsed as rmt host 'D'.
-        $n = @(& tar --force-local -tf $f 2>$null).Count
+        # Leaf-name relative read: -f/-tf 'D:\file' would be parsed as an rmt
+        # host on bsdtar (and --force-local is missing on some builds).
+        Push-Location (Split-Path $f -Parent)
+        $n = @(& tar -tf (Split-Path $f -Leaf) 2>$null).Count
+        $code = $LASTEXITCODE
+        Pop-Location
         "ENTRIES:$n"
-        "TAR-EXIT:$LASTEXITCODE"
+        "TAR-EXIT:$code"
     } -ArgumentList $File
     $t0 = Get-Date; $spin = '|/-\'; $tick = 0
     while ($job.State -eq 'Running') {
@@ -712,11 +718,13 @@ function Invoke-BackupPhase {
         } else {
             $lf = Join-Path $archDir "state-export-$stamp.tar.gz"
             # --exclude keeps the archives dir out of its own export tar.
-            # --force-local: bsdtar treats -f "D:\..." as an rmt host "D".
+            # tar writes to STDOUT (-f -) and cmd redirects to the file: a
+            # drive-letter -f arg gets parsed as an rmt host ("D") on bsdtar,
+            # and --force-local isn't supported on every Windows build.
             $pushes += @{
                 Mode            = 'local'
                 LocalFile       = $lf
-                TarArgs         = "-czf `"$lf`" --force-local --exclude `"backup-$stamp/archives`" -C `"$($b.LocalPath)`" `"backup-$stamp`""
+                TarArgs         = "-czf - --exclude `"backup-$stamp/archives`" -C `"$($b.LocalPath)`" `"backup-$stamp`""
                 Label           = 'state export'
                 ExpectedEntries = -1
                 RawBytes        = 0
@@ -773,7 +781,7 @@ function Invoke-BackupPhase {
                     $pushes += @{
                         Mode            = 'local'
                         LocalFile       = $lf
-                        TarArgs         = "-czf `"$lf`" --force-local -C `"$($s.Path)`" -T `"$listPath`""
+                        TarArgs         = "-czf - -C `"$($s.Path)`" -T `"$listPath`""
                         Label           = "$($s.Path)\$suffix"
                         ExpectedEntries = [long]$part.Count
                         RawBytes        = $partBytes
