@@ -30,11 +30,15 @@ function Get-BackupPlan {
         foreach ($s in @($b.Sources) | Where-Object { $_ -and $_.Path }) {
             $items += "archive source $($s.Path) -> remote, chunked per top-level dir + retried (excl: $($s.Exclude -join ', '))"
         }
+        $title = 'Backup :: state export + remote archive'
+    } else {
+        $items += "local archives: $($b.LocalPath)\backup-<stamp>\archives\  (chunked tar.gz, tar -tf verified)"
+        foreach ($s in @($b.Sources) | Where-Object { $_ -and $_.Path }) {
+            $items += "archive source $($s.Path) -> local, chunked per top-level dir + retried (excl: $($s.Exclude -join ', '))"
+        }
+        $title = 'Backup :: state export + local archives'
     }
-    elseif (@($b.Sources | Where-Object { $_ -and $_.Path }).Count -gt 0) {
-        $items += 'NOTE: Backup.Sources is set but Remote.Enabled=$false -- sources skipped'
-    }
-    return @{ Title = 'Backup :: state export + remote archive'; Items = $items; Risk = $false }
+    return @{ Title = $title; Items = $items; Risk = $false }
 }
 
 # --- internal helpers --------------------------------------------------------
@@ -441,6 +445,129 @@ function Test-RemoteArchive {
     return @{ Entries = $entries; Bytes = $bytes }
 }
 
+function Invoke-TarLocalPush {
+    # Local-mode sibling of the SSH push: tar writes the archive file directly
+    # and we poll the LOCAL file size for the same live status line. No ssh,
+    # no remote stat -- the target file itself is the progress signal.
+    param(
+        [string]$LocalFile,
+        [string]$TarArgs,            # -czf "<file>" -C "<root>" -T "<list>"
+        [string]$Label,
+        [long]$ExpectedRawBytes = 0,
+        [int]$Index = 0, [int]$Count = 0,
+        [long]$OverallDoneRaw = 0, [long]$OverallTotalRaw = 0
+    )
+    $tarErr  = Join-Path $env:TEMP ("anni-tarerr-" + [guid]::NewGuid().ToString('N') + ".log")
+    $cmdLine = "tar $TarArgs 2>`"$tarErr`""
+    $ctx = if ($ExpectedRawBytes -gt 0) { " (~{0:n2} GB raw)" -f ($ExpectedRawBytes / 1GB) } else { '' }
+    $pos = if ($Count -gt 0) { "[$Index/$Count] " } else { '' }
+    Write-Log -Level STEP -Message "archiving $pos-> $LocalFile$ctx"
+    Write-Log -Level DEBUG -Message "pipeline: $cmdLine"
+    $proc = Start-Process -FilePath cmd.exe -ArgumentList '/c', $cmdLine -NoNewWindow -PassThru
+    Write-Log -Level DEBUG -Message "archive process started (pid $($proc.Id))"
+
+    $overall = if ($OverallTotalRaw -gt 0) {
+        "  |  overall {0:n1}/{1:n1} GB" -f ($OverallDoneRaw / 1GB), ($OverallTotalRaw / 1GB)
+    } else { '' }
+    $spin = '|/-\'; $tick = 0
+    $lastSize = -1L; $rate = 0.0; $lastGrowth = Get-Date; $started = Get-Date; $maxStall = 0
+    while (-not $proc.HasExited) {
+        Start-Sleep -Seconds 1; $tick++
+        $now = Get-Date
+        $el  = ($now - $started).ToString('mm\:ss')
+        $sp  = $spin[$tick % $spin.Length]
+        $sz  = (Get-Item -LiteralPath $LocalFile -ErrorAction SilentlyContinue).Length
+        if ($null -eq $sz) { $sz = 0 }
+        if ($sz -gt $lastSize) {
+            $gap  = [Math]::Max(($now - $lastGrowth).TotalSeconds, 1)
+            $rate = ($sz - [Math]::Max($lastSize, 0)) / $gap / 1MB
+            $lastSize = $sz; $lastGrowth = $now; $maxStall = 0
+            Write-StatusLine ("  {0}{1} {2}  |  {3:n2} GB written  |  {4:n1} MB/s  |  {5} elapsed{6}" -f $pos, $sp, $Label, ($sz / 1GB), $rate, $el, $overall)
+        } else {
+            $stalled  = [int]($now - $lastGrowth).TotalSeconds
+            $maxStall = [Math]::Max($maxStall, $stalled)
+            if ($lastSize -le 0) {
+                Write-StatusLine ("  {0}{1} {2}  |  compressing + buffering ({3}s)  |  {4} elapsed{5}" -f $pos, $sp, $Label, $stalled, $el, $overall)
+            } elseif ($stalled -ge 30) {
+                Write-StatusLine ("  {0}{1} {2}  |  holding {3:n2} GB  |  STALLED {4}s (auto-kill ~240s)  |  {5} elapsed{6}" -f $pos, $sp, $Label, ($lastSize / 1GB), $stalled, $el, $overall)
+            } else {
+                $rateStr = if ($rate -gt 0) { "{0:n1} MB/s" -f $rate } else { '-- MB/s' }
+                Write-StatusLine ("  {0}{1} {2}  |  {3:n2} GB written  |  {4}  |  {5} elapsed{6}" -f $pos, $sp, $Label, ($lastSize / 1GB), $rateStr, $el, $overall)
+            }
+        }
+        # A hung USB target shows as zero growth; kill rather than wait forever.
+        if (($now - $lastGrowth).TotalSeconds -gt 240) {
+            Clear-StatusLine
+            Write-Log -Level WARN -Message ("{0}: no archive growth in 240s -- killing (target drive gone?)" -f $Label)
+            try { $proc.Kill() } catch {}
+            Remove-Item -LiteralPath $tarErr -Force -ErrorAction SilentlyContinue
+            throw "local archive stalled -- target drive unresponsive"
+        }
+    }
+    $proc.WaitForExit()
+    Clear-StatusLine
+    $took = ((Get-Date) - $started).ToString('mm\:ss')
+    Write-Log -Level INFO -Message ("archive process exited (code {0}) after {1}; {2:n2} GB written" -f $proc.ExitCode, $took, ([Math]::Max($lastSize, 0) / 1GB))
+    # Same tar-stderr summary as the SSH push: vanished source files are
+    # benign noise, real failures also fail the integrity check next.
+    $tarWarnings = @(Get-Content -LiteralPath $tarErr -ErrorAction SilentlyContinue |
+                     Where-Object { $_ -and $_ -notmatch 'Error exit delayed' })
+    if ($tarWarnings.Count -gt 0) {
+        $sample = ($tarWarnings[0] -replace '^tar:\s*', '').Trim()
+        Write-Log -Level WARN -Message ("{0}: tar reported {1} source warning(s) (e.g. '{2}') -- usually files that vanished mid-archive; archive integrity is checked next" -f $Label, $tarWarnings.Count, $sample)
+        foreach ($w in $tarWarnings) { Write-Log -Level DEBUG -Message "  tar: $w" }
+    }
+    Remove-Item -LiteralPath $tarErr -Force -ErrorAction SilentlyContinue
+    if ($proc.ExitCode -ne 0) { throw "tar archive failed (exit $($proc.ExitCode))" }
+}
+
+function Test-LocalArchive {
+    # Local mirror of Test-RemoteArchive: bsdtar -tf reads the whole stream
+    # and reports its OWN exit code, so a truncated/corrupt write fails here.
+    # Same vanished-source tolerance as the remote verify (live tree).
+    param([string]$File, [long]$ExpectedEntries = -1)
+    Write-Log -Level INFO -Message "verifying -> $File (tar -tf reads the whole stream)"
+    $job = Start-Job -ScriptBlock {
+        param($f)
+        $PSNativeCommandUseErrorActionPreference = $false
+        # --force-local: 'D:\file' would otherwise be parsed as rmt host 'D'.
+        $n = @(& tar --force-local -tf $f 2>$null).Count
+        "ENTRIES:$n"
+        "TAR-EXIT:$LASTEXITCODE"
+    } -ArgumentList $File
+    $t0 = Get-Date; $spin = '|/-\'; $tick = 0
+    while ($job.State -eq 'Running') {
+        Start-Sleep -Seconds 1; $tick++
+        $elapsed = ((Get-Date) - $t0).TotalSeconds
+        if ($job.State -eq 'Running') {
+            Write-StatusLine ("  {0} verifying {1} ... {2:n0}s (reading whole gzip stream)" -f $spin[$tick % $spin.Length], (Split-Path $File -Leaf), $elapsed)
+        }
+        if ($elapsed -gt 600) {
+            Clear-StatusLine
+            Stop-Job $job; Remove-Job $job -Force
+            throw "local verify timed out after 600s for $File"
+        }
+    }
+    Clear-StatusLine
+    $raw = @(Receive-Job $job)
+    Remove-Job $job -Force
+    $tarLine  = @($raw | Where-Object { "$_" -match '^TAR-EXIT:' })[-1]
+    $tarExit  = if ($tarLine) { [int]("$tarLine" -replace '^TAR-EXIT:', '') } else { -1 }
+    $entLine  = @($raw | Where-Object { "$_" -match '^ENTRIES:' })[-1]
+    $entries  = if ($entLine) { [long]("$entLine" -replace '^ENTRIES:', '') } else { 0 }
+    if ($tarExit -ne 0) { throw "local archive failed integrity (tar exit $tarExit): $File" }
+    $bytes = (Get-Item -LiteralPath $File).Length
+    if ($ExpectedEntries -ge 0 -and $entries -lt $ExpectedEntries) {
+        $missing = $ExpectedEntries - $entries
+        if ($entries -lt [long][Math]::Floor($ExpectedEntries * 0.5)) {
+            throw "archive lists $entries entries, scanned $ExpectedEntries ($missing missing, >50% short) -- source changed drastically; not trusting this archive"
+        }
+        Write-Log -Level WARN -Message ("  {0}: {1:n0} entries archived, {2:n0} scanned ({3:n0} source file(s) vanished during archiving -- stream verified intact)" -f (Split-Path $File -Leaf), $entries, $ExpectedEntries, $missing)
+    }
+    Write-Log -Level INFO -Message ("  local verify finished in {0:n0}s" -f ((Get-Date) - $t0).TotalSeconds)
+    return @{ Entries = $entries; Bytes = $bytes }
+}
+
 function Send-BackupManifest {
     # Small JSON inventory of the backup set -- the future restore flow reads
     # this to know what exists before touching anything.
@@ -482,15 +609,17 @@ function Invoke-BackupPhase {
         if ($b.Remote.Enabled) {
             $r = $b.Remote
             Write-Log -Level WARN -Message "[dry-run] would push archives to $($r.User)@$($r.Host):$($r.Path)/"
-            foreach ($s in @($b.Sources) | Where-Object { $_ -and $_.Path }) {
-                if (Test-Path -LiteralPath $s.Path) {
-                    $chunks = Get-BackupChunks -Root $s.Path -Exclude ([string[]]$s.Exclude)
-                    $files  = $chunks.Values | ForEach-Object { $_ }
-                    $bytes  = ($files | Measure-Object -Property Length -Sum).Sum
-                    Write-Log -Level WARN -Message ("[dry-run]   {0}: {1:n0} files, ~{2:n1} GB in {3} chunk(s)" -f $s.Path, @($files).Count, ($bytes / 1GB), $chunks.Count)
-                } else {
-                    Write-Log -Level WARN -Message "[dry-run]   $($s.Path): NOT FOUND (skipped at run time)"
-                }
+        } else {
+            Write-Log -Level WARN -Message "[dry-run] would write local archives to $dest\archives\"
+        }
+        foreach ($s in @($b.Sources) | Where-Object { $_ -and $_.Path }) {
+            if (Test-Path -LiteralPath $s.Path) {
+                $chunks = Get-BackupChunks -Root $s.Path -Exclude ([string[]]$s.Exclude)
+                $files  = $chunks.Values | ForEach-Object { $_ }
+                $bytes  = ($files | Measure-Object -Property Length -Sum).Sum
+                Write-Log -Level WARN -Message ("[dry-run]   {0}: {1:n0} files, ~{2:n1} GB in {3} chunk(s)" -f $s.Path, @($files).Count, ($bytes / 1GB), $chunks.Count)
+            } else {
+                Write-Log -Level WARN -Message "[dry-run]   $($s.Path): NOT FOUND (skipped at run time)"
             }
         }
         return
@@ -536,37 +665,62 @@ function Invoke-BackupPhase {
         Write-Log -Level WARN -Message "Local export to $($b.LocalPath) failed: $($_.Exception.Message) -- continuing."
     }
 
-    # --- 2. remote archive push + verify ---------------------------------------
-    if (-not $b.Remote.Enabled) { return }
-
-    $r = $b.Remote
-    # Server optional: an unreachable/failed remote is a LOUD warning, not a
-    # crash. The local config snapshot already succeeded; we just can't push
-    # offsite right now. The run finishes 0 so a flaky server never aborts it --
-    # but the warning makes it unmistakable that C:\MyFolder did NOT go offsite.
-    try {
-        $conn = Invoke-BackupRemotePreflight -Remote $r   # throws on failure
-    } catch {
-        Write-Log -Level WARN -Message '=================================================================='
-        Write-Log -Level WARN -Message "REMOTE BACKUP SKIPPED -- server not reachable: $($_.Exception.Message)"
-        Write-Log -Level WARN -Message "  C:\MyFolder was NOT pushed offsite. Only the local config snapshot"
-        Write-Log -Level WARN -Message "  was saved: $dest"
-        Write-Log -Level WARN -Message '  Re-run the Backup phase once the server is back to push your data.'
-        Write-Log -Level WARN -Message '=================================================================='
-        return
+    # --- 2. archive push + verify ----------------------------------------------
+    # Remote (SSH) when enabled AND reachable; otherwise archives are written
+    # into the local backup dir. A dead remote degrades to local with a loud
+    # banner -- the sources still get archived somewhere instead of nowhere.
+    $remoteOn = [bool]$b.Remote.Enabled
+    $r      = $b.Remote
+    $conn   = $null; $spec = $null; $sshPre = $null
+    if ($remoteOn) {
+        try {
+            $conn   = Invoke-BackupRemotePreflight -Remote $r   # throws on failure
+            $spec   = $conn.Spec
+            $sshPre = ConvertTo-CmdArgs (@($conn.SshArgs) + $spec)
+        } catch {
+            Write-Log -Level WARN -Message '=================================================================='
+            Write-Log -Level WARN -Message "REMOTE UNREACHABLE -- degrading to local archives: $($_.Exception.Message)"
+            Write-Log -Level WARN -Message "  Sources will be archived on LOCAL disk instead of pushed offsite."
+            Write-Log -Level WARN -Message '=================================================================='
+            $remoteOn = $false
+        }
     }
-    $spec   = $conn.Spec
-    $sshPre = ConvertTo-CmdArgs (@($conn.SshArgs) + $spec)
+
+    $archDir = $null
+    if (-not $remoteOn) {
+        if (-not $localOk) {
+            Write-Log -Level WARN -Message 'No remote AND no local target (LocalPath unavailable) -- sources skipped entirely.'
+            return
+        }
+        $archDir = Join-Path $dest 'archives'
+        New-Item -ItemType Directory -Path $archDir -Force | Out-Null
+        Write-Log -Level INFO -Message "local archive mode -> $archDir"
+    }
 
     $pushes = @()
 
     # 2a. the state export itself, when it was written
     if ($localOk) {
-        $pushes += @{
-            RemoteFile      = "$($r.Path)/state-export-$stamp.tar.gz"
-            TarArgs         = "-czf - -C `"$($b.LocalPath)`" `"backup-$stamp`""
-            Label           = 'state export'
-            ExpectedEntries = -1
+        if ($remoteOn) {
+            $pushes += @{
+                Mode            = 'remote'
+                RemoteFile      = "$($r.Path)/state-export-$stamp.tar.gz"
+                TarArgs         = "-czf - -C `"$($b.LocalPath)`" `"backup-$stamp`""
+                Label           = 'state export'
+                ExpectedEntries = -1
+            }
+        } else {
+            $lf = Join-Path $archDir "state-export-$stamp.tar.gz"
+            # --exclude keeps the archives dir out of its own export tar.
+            # --force-local: bsdtar treats -f "D:\..." as an rmt host "D".
+            $pushes += @{
+                Mode            = 'local'
+                LocalFile       = $lf
+                TarArgs         = "-czf `"$lf`" --force-local --exclude `"backup-$stamp/archives`" -C `"$($b.LocalPath)`" `"backup-$stamp`""
+                Label           = 'state export'
+                ExpectedEntries = -1
+                RawBytes        = 0
+            }
         }
     }
 
@@ -604,14 +758,28 @@ function Invoke-BackupPhase {
                 New-BackupFileList -Files $part -ListPath $listPath
                 $listPaths["$leaf-$safe"] = $listPath
                 $partBytes = [long]($part | Measure-Object -Property Length -Sum).Sum
-                $pushes += @{
-                    RemoteFile      = "$($r.Path)/$leaf-$safe-$stamp.tar.gz"
-                    TarArgs         = "-czf - -C `"$($s.Path)`" -T `"$listPath`""
-                    Label           = "$($s.Path)\$suffix"
-                    ExpectedEntries = [long]$part.Count
-                    RawBytes        = $partBytes
+                $arcName  = "$leaf-$safe-$stamp.tar.gz"
+                if ($remoteOn) {
+                    $pushes += @{
+                        Mode            = 'remote'
+                        RemoteFile      = "$($r.Path)/$arcName"
+                        TarArgs         = "-czf - -C `"$($s.Path)`" -T `"$listPath`""
+                        Label           = "$($s.Path)\$suffix"
+                        ExpectedEntries = [long]$part.Count
+                        RawBytes        = $partBytes
+                    }
+                } else {
+                    $lf = Join-Path $archDir $arcName
+                    $pushes += @{
+                        Mode            = 'local'
+                        LocalFile       = $lf
+                        TarArgs         = "-czf `"$lf`" --force-local -C `"$($s.Path)`" -T `"$listPath`""
+                        Label           = "$($s.Path)\$suffix"
+                        ExpectedEntries = [long]$part.Count
+                        RawBytes        = $partBytes
+                    }
                 }
-                Write-Log -Level INFO -Message ("  chunk {0,-14} {1,7:n0} files, ~{2:n2} GB -> {3}" -f $suffix, $part.Count, ($partBytes / 1GB), "$leaf-$safe-$stamp.tar.gz")
+                Write-Log -Level INFO -Message ("  chunk {0,-14} {1,7:n0} files, ~{2:n2} GB -> {3}" -f $suffix, $part.Count, ($partBytes / 1GB), $arcName)
                 # A part over the cap means a few very large files that can't be
                 # sub-split (tar -T is file-granular). Set expectations: it's a
                 # long single stream and a mid-transfer link drop re-sends it whole.
@@ -634,38 +802,51 @@ function Invoke-BackupPhase {
             $done = $false
             for ($attempt = 1; $attempt -le $maxTries -and -not $done; $attempt++) {
                 try {
+                    $arcDest = if ($p.Mode -eq 'remote') { $p.RemoteFile } else { $p.LocalFile }
                     $v = $null
                     if ($attempt -gt 1) {
                         # A failed attempt may have completed the upload and
-                        # only died during verify -- if the remote file already
-                        # validates, don't re-stream it.
-                        Write-Log -Level INFO -Message 'checking whether the previous attempt left a complete remote archive...'
+                        # only died during verify -- if the file already
+                        # validates, don't re-write it.
+                        Write-Log -Level INFO -Message 'checking whether the previous attempt left a complete archive...'
                         try {
-                            $v = Test-RemoteArchive -SshArgs $conn.SshArgs -Spec $spec `
-                                    -RemoteFile $p.RemoteFile -ExpectedEntries $p.ExpectedEntries
-                            Write-Log -Level OK -Message "previous attempt's archive verifies -- skipping re-push"
+                            if ($p.Mode -eq 'remote') {
+                                $v = Test-RemoteArchive -SshArgs $conn.SshArgs -Spec $spec `
+                                        -RemoteFile $p.RemoteFile -ExpectedEntries $p.ExpectedEntries
+                            } else {
+                                $v = Test-LocalArchive -File $p.LocalFile -ExpectedEntries $p.ExpectedEntries
+                            }
+                            Write-Log -Level OK -Message "previous attempt's archive verifies -- skipping re-write"
                         } catch {
-                            Write-Log -Level INFO -Message "remote archive incomplete -- re-pushing"
+                            Write-Log -Level INFO -Message "archive incomplete -- re-writing"
                             $v = $null
                         }
                     }
                     if (-not $v) {
-                        Invoke-TarSshPush -SshPrefix $sshPre -RemoteFile $p.RemoteFile -TarArgs $p.TarArgs `
-                                -SshArgs $conn.SshArgs -Spec $spec -Label $p.Label `
-                                -ExpectedRawBytes ([long]$p.RawBytes) `
-                                -Index $idx -Count $pushes.Count `
-                                -OverallDoneRaw $overallDoneRaw -OverallTotalRaw $overallTotalRaw
-                        $v = Test-RemoteArchive -SshArgs $conn.SshArgs -Spec $spec `
-                                -RemoteFile $p.RemoteFile -ExpectedEntries $p.ExpectedEntries
+                        if ($p.Mode -eq 'remote') {
+                            Invoke-TarSshPush -SshPrefix $sshPre -RemoteFile $p.RemoteFile -TarArgs $p.TarArgs `
+                                    -SshArgs $conn.SshArgs -Spec $spec -Label $p.Label `
+                                    -ExpectedRawBytes ([long]$p.RawBytes) `
+                                    -Index $idx -Count $pushes.Count `
+                                    -OverallDoneRaw $overallDoneRaw -OverallTotalRaw $overallTotalRaw
+                            $v = Test-RemoteArchive -SshArgs $conn.SshArgs -Spec $spec `
+                                    -RemoteFile $p.RemoteFile -ExpectedEntries $p.ExpectedEntries
+                        } else {
+                            Invoke-TarLocalPush -LocalFile $p.LocalFile -TarArgs $p.TarArgs -Label $p.Label `
+                                    -ExpectedRawBytes ([long]$p.RawBytes) `
+                                    -Index $idx -Count $pushes.Count `
+                                    -OverallDoneRaw $overallDoneRaw -OverallTotalRaw $overallTotalRaw
+                            $v = Test-LocalArchive -File $p.LocalFile -ExpectedEntries $p.ExpectedEntries
+                        }
                     }
                     $archives += [PSCustomObject]@{
-                        file     = (Split-Path $p.RemoteFile -Leaf)
+                        file     = (Split-Path $arcDest -Leaf)
                         source   = $p.Label
                         bytes    = $v.Bytes
                         entries  = $v.Entries
                         verified = $true
                     }
-                    Write-Log -Level OK -Message ("verified {0}/{1}: {2}  ({3:n0} entries, {4:n1} MB on remote)" -f $idx, $pushes.Count, (Split-Path $p.RemoteFile -Leaf), $v.Entries, ($v.Bytes / 1MB))
+                    Write-Log -Level OK -Message ("verified {0}/{1}: {2}  ({3:n0} entries, {4:n1} MB)" -f $idx, $pushes.Count, (Split-Path $arcDest -Leaf), $v.Entries, ($v.Bytes / 1MB))
                     $overallDoneRaw += [long]$p.RawBytes
                     $done = $true
                 } catch {
@@ -685,13 +866,31 @@ function Invoke-BackupPhase {
         }
     }
 
-    if ($archives.Count -gt 0) {
-        Send-BackupManifest -SshPrefix $sshPre -RemoteDir $r.Path -Stamp $stamp -Archives $archives
+    if ($remoteOn) {
+        if ($archives.Count -gt 0) {
+            Send-BackupManifest -SshPrefix $sshPre -RemoteDir $r.Path -Stamp $stamp -Archives $archives
+        }
+    } elseif ($archives.Count -gt 0) {
+        # Same manifest shape as the remote upload, kept next to the archives.
+        $man = [PSCustomObject]@{
+            createdAt = (Get-Date).ToString('o')
+            machine   = $env:COMPUTERNAME
+            user      = $env:USERNAME
+            mode      = 'local'
+            archives  = @($archives)
+        }
+        $manPath = Join-Path $dest "backup-manifest-$stamp.json"
+        $man | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manPath -Encoding UTF8
+        Write-Log -Level OK -Message "manifest -> $manPath"
     }
     if ($failures.Count -gt 0) {
         throw "Backup incomplete -- $($failures.Count) of $($pushes.Count) archives failed: $($failures -join ' | ')"
     }
     if ($pushes.Count -gt 0) {
-        Write-Log -Level OK -Message "Remote backup complete + verified ($($archives.Count) archives): $spec`:$($r.Path)/"
+        if ($remoteOn) {
+            Write-Log -Level OK -Message "Remote backup complete + verified ($($archives.Count) archives): $spec`:$($r.Path)/"
+        } else {
+            Write-Log -Level OK -Message "Local backup complete + verified ($($archives.Count) archives): $archDir"
+        }
     }
 }

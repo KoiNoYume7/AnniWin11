@@ -28,12 +28,17 @@
 
         # Push archives to a remote host over SSH (e.g. the RPi4 on Tailscale).
         # Path is relative to the remote user's home directory.
+        # Offsite target DISABLED: yme-04 (RPi4) is decommissioned -- archives
+        # are written to LocalPath\backup-<stamp>\archives instead. Flip
+        # Enabled to $true and update Host/KeyPath when a new server exists.
         Remote = @{
-            Enabled = $true
+            Enabled = $false
             User    = 'akira'
             Host    = 'yme-04'            # Tailscale MagicDNS name
             Path    = 'backups/yme-02'
-            KeyPath = "$env:USERPROFILE\.ssh\id_ed25519_yme-04"   # tools/Deploy-BackupKey.ps1
+            # '~' stays literal in the psd1 (Import-PowerShellDataFile rejects
+            # $env: interpolation); Get-BackupSshBase expands it at run time.
+            KeyPath = '~/.ssh/anni_backup_ed25519'                # tools/Deploy-BackupKey.ps1
         }
 
         # File-level backup: each source tree is streamed as tar.gz to Remote.
