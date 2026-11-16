@@ -162,7 +162,7 @@ function Get-PhaseManifest {
 # --- Enabled phases (from the unified Script section) ------------------------
 $enabled = @($cfg.Script.PhaseOrder | Where-Object { $cfg.Script.Phases[$_] -eq $true -and $registry.Contains($_) })
 if ($Only -and $Only.Count -gt 0) {
-    $requested = @($Only | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    $requested = @($Only | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     $dropped   = @($requested | Where-Object { $enabled -notcontains $_ })
     $enabled   = @($enabled | Where-Object { $requested -contains $_ })
     foreach ($d in $dropped) { Write-Log -Level WARN -Message "-Only: '$d' is not an enabled phase; ignored." }

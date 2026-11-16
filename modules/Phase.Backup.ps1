@@ -144,6 +144,9 @@ function Write-StatusLine {
     try {
         if ([Console]::IsOutputRedirected) { Write-Host $Text; return }
         $w = [Console]::WindowWidth
+        # A line longer than the window wraps; the next \r then rewinds only
+        # the wrapped row and fragments pile up. Clamp instead.
+        if ($Text.Length -gt ($w - 1)) { $Text = $Text.Substring(0, $w - 1) }
         [Console]::Write("`r{0}{1}" -f $Text, (' ' * [Math]::Max(0, ($w - $Text.Length - 1))))
     } catch { }   # cosmetics must never break a push
 }
@@ -267,6 +270,7 @@ function Invoke-TarSshPush {
     $lastGrowth = Get-Date
     $started    = Get-Date
     $maxStall   = 0
+    $lastPerm   = Get-Date
 
     # Decoupled display: tick the line every 1s (so it visibly moves and never
     # looks frozen) but only touch the network on the 10s probe. Fewer SSH
@@ -307,15 +311,23 @@ function Invoke-TarSshPush {
             # of every chunk (text/code can take 20-40s) -- say so, don't cry
             # "unreachable" and make a healthy push look dead.
             $waited = [int]($now - $started).TotalSeconds
-            Write-StatusLine ("  {0}{1} {2}  |  compressing + buffering ({3}s, no bytes flushed yet)  |  {4} elapsed{5}" -f $pos, $sp, $Label, $waited, $el, $overall)
+            $s = "  {0}{1} {2}  |  compressing + buffering ({3}s, no bytes flushed yet)  |  {4} elapsed{5}" -f $pos, $sp, $Label, $waited, $el, $overall
         } else {
             $stalled = [int]($now - $lastGrowth).TotalSeconds
             if ($stalled -ge 30) {
-                Write-StatusLine ("  {0}{1} {2}  |  holding {3:n2} GB  |  STALLED {4}s (auto-kill ~240s)  |  {5} elapsed{6}" -f $pos, $sp, $Label, ($lastSize / 1GB), $stalled, $el, $overall)
+                $s = "  {0}{1} {2}  |  holding {3:n2} GB  |  STALLED {4}s (auto-kill ~240s)  |  {5} elapsed{6}" -f $pos, $sp, $Label, ($lastSize / 1GB), $stalled, $el, $overall
             } else {
                 $rateStr = if ($rate -gt 0) { "{0:n1} MB/s" -f $rate } else { '-- MB/s' }
-                Write-StatusLine ("  {0}{1} {2}  |  {3:n2} GB sent  |  {4}  |  {5} elapsed{6}" -f $pos, $sp, $Label, ($lastSize / 1GB), $rateStr, $el, $overall)
+                $s = "  {0}{1} {2}  |  {3:n2} GB sent  |  {4}  |  {5} elapsed{6}" -f $pos, $sp, $Label, ($lastSize / 1GB), $rateStr, $el, $overall
             }
+        }
+        Write-StatusLine $s
+        # Same periodic-permanent guarantee as the local push: proof of life
+        # in the log + any console even if the in-place line can't render.
+        if (($now - $lastPerm).TotalSeconds -ge 25) {
+            Clear-StatusLine
+            Write-Log -Level INFO -Message ($s.Trim())
+            $lastPerm = $now
         }
 
         # Backstop kill: if the session never established (pre-auth stall the
@@ -394,12 +406,18 @@ function Test-RemoteArchive {
     $t0   = Get-Date
     $spin = '|/-\'
     $tick = 0
+    $permAt = 0
     while ($job.State -eq 'Running') {
         Start-Sleep -Seconds 1
         $tick++
         $elapsed = ((Get-Date) - $t0).TotalSeconds
         if ($job.State -eq 'Running') {
             Write-StatusLine ("  {0} verifying {1} ... {2:n0}s (reading whole gzip stream)" -f $spin[$tick % $spin.Length], (Split-Path $RemoteFile -Leaf), $elapsed)
+            if ($elapsed - $permAt -ge 25) {
+                Clear-StatusLine
+                Write-Log -Level INFO -Message ("still verifying {0}... {1:n0}s" -f (Split-Path $RemoteFile -Leaf), $elapsed)
+                $permAt = $elapsed
+            }
         }
         # 600s ceiling: a 10 GB archive on the Pi already reads in ~256s, so
         # 300s risked false-failing a good archive on a slow decompress. This
@@ -473,6 +491,7 @@ function Invoke-TarLocalPush {
     } else { '' }
     $spin = '|/-\'; $tick = 0
     $lastSize = -1L; $rate = 0.0; $lastGrowth = Get-Date; $started = Get-Date; $maxStall = 0
+    $lastPerm = Get-Date
     while (-not $proc.HasExited) {
         Start-Sleep -Seconds 1; $tick++
         $now = Get-Date
@@ -484,18 +503,27 @@ function Invoke-TarLocalPush {
             $gap  = [Math]::Max(($now - $lastGrowth).TotalSeconds, 1)
             $rate = ($sz - [Math]::Max($lastSize, 0)) / $gap / 1MB
             $lastSize = $sz; $lastGrowth = $now; $maxStall = 0
-            Write-StatusLine ("  {0}{1} {2}  |  {3:n2} GB written  |  {4:n1} MB/s  |  {5} elapsed{6}" -f $pos, $sp, $Label, ($sz / 1GB), $rate, $el, $overall)
+            $s = "  {0}{1} {2}  |  {3:n2} GB written  |  {4:n1} MB/s  |  {5} elapsed{6}" -f $pos, $sp, $Label, ($sz / 1GB), $rate, $el, $overall
         } else {
             $stalled  = [int]($now - $lastGrowth).TotalSeconds
             $maxStall = [Math]::Max($maxStall, $stalled)
             if ($lastSize -le 0) {
-                Write-StatusLine ("  {0}{1} {2}  |  compressing + buffering ({3}s)  |  {4} elapsed{5}" -f $pos, $sp, $Label, $stalled, $el, $overall)
+                $s = "  {0}{1} {2}  |  compressing + buffering ({3}s)  |  {4} elapsed{5}" -f $pos, $sp, $Label, $stalled, $el, $overall
             } elseif ($stalled -ge 30) {
-                Write-StatusLine ("  {0}{1} {2}  |  holding {3:n2} GB  |  STALLED {4}s (auto-kill ~240s)  |  {5} elapsed{6}" -f $pos, $sp, $Label, ($lastSize / 1GB), $stalled, $el, $overall)
+                $s = "  {0}{1} {2}  |  holding {3:n2} GB  |  STALLED {4}s (auto-kill ~240s)  |  {5} elapsed{6}" -f $pos, $sp, $Label, ($lastSize / 1GB), $stalled, $el, $overall
             } else {
                 $rateStr = if ($rate -gt 0) { "{0:n1} MB/s" -f $rate } else { '-- MB/s' }
-                Write-StatusLine ("  {0}{1} {2}  |  {3:n2} GB written  |  {4}  |  {5} elapsed{6}" -f $pos, $sp, $Label, ($lastSize / 1GB), $rateStr, $el, $overall)
+                $s = "  {0}{1} {2}  |  {3:n2} GB written  |  {4}  |  {5} elapsed{6}" -f $pos, $sp, $Label, ($lastSize / 1GB), $rateStr, $el, $overall
             }
+        }
+        Write-StatusLine $s
+        # Permanent progress line every 25s: if the in-place line can't render
+        # in this console at all, these still prove the push is alive -- and
+        # they land in the log file either way.
+        if (($now - $lastPerm).TotalSeconds -ge 25) {
+            Clear-StatusLine
+            Write-Log -Level INFO -Message ($s.Trim())
+            $lastPerm = $now
         }
         # A hung USB target shows as zero growth; kill rather than wait forever.
         if (($now - $lastGrowth).TotalSeconds -gt 240) {
@@ -541,12 +569,17 @@ function Test-LocalArchive {
         "ENTRIES:$n"
         "TAR-EXIT:$code"
     } -ArgumentList $File
-    $t0 = Get-Date; $spin = '|/-\'; $tick = 0
+    $t0 = Get-Date; $spin = '|/-\'; $tick = 0; $permAt = 0
     while ($job.State -eq 'Running') {
         Start-Sleep -Seconds 1; $tick++
         $elapsed = ((Get-Date) - $t0).TotalSeconds
         if ($job.State -eq 'Running') {
             Write-StatusLine ("  {0} verifying {1} ... {2:n0}s (reading whole gzip stream)" -f $spin[$tick % $spin.Length], (Split-Path $File -Leaf), $elapsed)
+            if ($elapsed - $permAt -ge 25) {
+                Clear-StatusLine
+                Write-Log -Level INFO -Message ("still verifying {0}... {1:n0}s" -f (Split-Path $File -Leaf), $elapsed)
+                $permAt = $elapsed
+            }
         }
         if ($elapsed -gt 600) {
             Clear-StatusLine
