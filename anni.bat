@@ -6,11 +6,18 @@ echo  ===================================
 echo.
 
 :: ------- UAC ELEVATION ------- ::
-:: Check if running as admin. If not, relaunch elevated (forwarding args).
-net session >nul 2>&1
+:: Check for a high-integrity token (S-1-16-12288). 'net session' depends on
+:: the Server service and false-negatives on debloated/paused machines.
+whoami /groups | find "S-1-16-12288" >nul 2>&1
 if %errorlevel% neq 0 (
     echo Requesting administrator privileges...
-    powershell -Command "Start-Process -FilePath '%~f0' -ArgumentList '%*' -Verb RunAs"
+    powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -ArgumentList '%*' -Verb RunAs"
+    if %errorlevel% neq 0 (
+        echo.
+        echo  Elevation was declined or failed. Right-click anni.bat -^> Run as administrator.
+        echo.
+        pause
+    )
     exit /b
 )
 

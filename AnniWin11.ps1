@@ -7,10 +7,11 @@
 #  verification state, and runs the phase engine with manifests adapted from
 #  the unified config. This is the dev/test entry for the converged product.
 #
+#    anni.bat                                logo -> status -> run-mode menu
 #    pwsh -File AnniWin11.ps1 -Status          config + verify state only
 #    pwsh -File AnniWin11.ps1 -Convert         regenerate machine.psd1
 #    pwsh -File AnniWin11.ps1 -Verify          stamp config verified + marker
-#    pwsh -File AnniWin11.ps1 -DryRun          preview phases
+#    pwsh -File AnniWin11.ps1 -DryRun          preview all enabled phases
 #    pwsh -File AnniWin11.ps1 -Only Backup     run one phase
 #    pwsh -File AnniWin11.ps1 -LocalOnly       backup without touching the server
 #    pwsh -File AnniWin11.ps1 -Yes             unattended (requires verified)
@@ -48,8 +49,13 @@ $root = $PSScriptRoot
 . (Join-Path $root 'lib\Winget.ps1')
 . (Join-Path $root 'lib\MachineConfig.ps1')
 . (Join-Path $root 'lib\Verify.ps1')
+. (Join-Path $root 'lib\Menu.ps1')
 Get-ChildItem (Join-Path $root 'modules') -Filter 'Phase.*.ps1' -ErrorAction SilentlyContinue |
     ForEach-Object { . $_.FullName }
+
+# Splash art before the transcript starts -- ANSI escapes must not land in
+# the log file. No-op when stdout is redirected.
+Show-AnniBanner -Root $root
 
 # -Verbose (a CmdletBinding common parameter, forwarded by anni.bat/bootstrap)
 # drops the log threshold to DEBUG so the push layer emits its per-poll detail.
@@ -168,8 +174,20 @@ if ($Only -and $Only.Count -gt 0) {
     foreach ($d in $dropped) { Write-Log -Level WARN -Message "-Only: '$d' is not an enabled phase; ignored." }
     Write-Log -Level INFO -Message "-Only filter: $($enabled -join ', ')"
 }
+# --- Interactive run-mode menu ----------------------------------------------
+# A bare `anni.bat` run picks WHAT to do before any plan is shown -- otherwise
+# launching the tool "just to look" auto-chains into installing apps. Explicit
+# paths (-Only/-Yes/-Resume/-DryRun) keep their semantics and skip the menu.
+$interactiveMenu = (-not $Only) -and (-not $Yes) -and (-not $Resume) -and (-not $DryRun)
+if ($interactiveMenu) {
+    $mode = Read-RunMode -EnabledPhases $enabled
+    if ($mode.Action -eq 'exit') { Stop-Log; exit 0 }
+    $enabled = @($enabled | Where-Object { $mode.Phases -contains $_ })
+    Write-Log -Level INFO -Message "Selected mode -> phases: $($enabled -join ', ')"
+}
+
 if ($enabled.Count -eq 0) {
-    Write-Log -Level WARN -Message 'No phases enabled. Nothing to do.'
+    Write-Log -Level WARN -Message 'No phases enabled for the selected mode. Nothing to do.'
     Stop-Log; exit 0
 }
 if ($LocalOnly) { Write-Log -Level INFO -Message '-LocalOnly: Backup will not contact the server (local config snapshot only; C:\MyFolder is NOT pushed offsite).' }

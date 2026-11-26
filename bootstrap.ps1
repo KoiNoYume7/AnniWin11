@@ -34,7 +34,22 @@ Write-Section 'AnniWin11 v2 :: bootstrap'
 
 # --- 1. Elevation ----------------------------------------------------------
 if (-not (Test-Admin)) {
-    Write-Log -Level ERROR -Message 'Not running as Administrator. Re-launch via anni.bat.'
+    # Direct invocation of bootstrap (not via anni.bat): relaunch the .bat
+    # elevated rather than dying -- it does its own check and comes back here.
+    $bat = Join-Path $root 'anni.bat'
+    if (Test-Path -LiteralPath $bat) {
+        Write-Log -Level WARN -Message 'Not elevated -- relaunching via anni.bat (UAC prompt)...'
+        try {
+            Start-Process -FilePath $bat -Verb RunAs -ErrorAction Stop
+            Stop-Log
+            exit 0
+        } catch {
+            Write-Log -Level ERROR -Message "Elevation declined or failed: $($_.Exception.Message)"
+            Stop-Log
+            exit 1
+        }
+    }
+    Write-Log -Level ERROR -Message 'Not running as Administrator and anni.bat not found. Re-run elevated.'
     Stop-Log
     exit 1
 }
