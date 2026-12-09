@@ -18,7 +18,7 @@
 
 """AnniWin11: describe how a Windows 11 PC should look, then make it so."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 #: Name used for the command, the window title and the app folders.
 APP_NAME = "AnniWin11"

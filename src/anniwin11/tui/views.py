@@ -32,6 +32,7 @@ from textual.widget import Widget
 from textual.widgets import Static
 
 from .. import APP_NAME
+from ..profile import ProfileError, default_profile_path, load_profile
 
 if TYPE_CHECKING:
     from .app import AnniWin11App
@@ -92,7 +93,7 @@ class Card(Vertical):
 
     def compose(self) -> ComposeResult:
         yield Static(self._title, classes="card-title")
-        yield Static(self._body, classes="card-body")
+        yield Static(self._body, classes="card-body", markup=False)
 
 
 def build_view(view: View, app: "AnniWin11App") -> Widget:
@@ -105,6 +106,27 @@ def build_view(view: View, app: "AnniWin11App") -> Widget:
         *cards,
         id=view.id,
         classes="view",
+    )
+
+
+def profile_summary() -> str:
+    """What the default profile contains. Reads the file only, never winget."""
+    path = default_profile_path()
+    if not path.exists():
+        return (
+            f"No profile yet at {path}\n"
+            "Run 'AnniWin11 capture' to write one from this PC, then "
+            "'AnniWin11 status' to compare."
+        )
+    try:
+        profile = load_profile(path)
+    except ProfileError as error:
+        return f"The profile has a problem:\n{error}"
+    name = profile.name or "(unnamed)"
+    count = len(profile.apps.install)
+    return (
+        f"{name}: {count} apps\n{path}\n"
+        "Compare with 'AnniWin11 status'; this view shows it live from 0.4.0."
     )
 
 

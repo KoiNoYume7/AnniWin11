@@ -10,8 +10,8 @@ works and is tested. Each version is reviewed before it is committed.
 
 | Version | Milestone | Done when |
 |---|---|---|
-| **0.1.0** | Foundation | Shared `anni` package (palettes, Textual theme, logging, app paths). AnniWin11 package skeleton, `AnniWin11` command, TUI shell with live theme switching, lint + types + tests + CI, GPL-3.0 headers enforced by a test. |
-| 0.2.0 | Apps | `AnniWin11 capture` writes the `[apps]` profile section from this PC; `status` lists missing apps; `apply` installs them with winget and verifies each one. |
+| 0.1.0 ✓ | Foundation | Shared `anni` package (palettes, Textual theme, logging, app paths). AnniWin11 package skeleton, `AnniWin11` command, TUI shell with live theme switching, lint + types + tests + CI, GPL-3.0 headers enforced by a test. |
+| **0.2.0** | Apps | `AnniWin11 capture` writes the `[apps]` profile section from this PC; `status` lists missing apps; `apply` installs them with winget and verifies each one. |
 | 0.3.0 | Settings + debloat | Shipped catalog of documented tweaks; capture / status / apply for both; restore point before risky actions. |
 | 0.4.0 | TUI | Overview, Differences, Plan, Apply and Logs views working on 0.2 and 0.3. |
 | 0.5.0 | Backup / restore | Local or external drive target, manifest with SHA-256, verify, restore; shown in the TUI. |

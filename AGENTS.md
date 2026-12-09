@@ -8,17 +8,24 @@ A Python tool that describes how a Windows 11 PC should look (a TOML
 profile) and closes the gap: capture, status, apply, backup / restore.
 Rewritten from scratch in December 2026; the old PowerShell suite is gone
 from the tree and lives only in git history. Design: `docs/ARCHITECTURE.md`.
-Milestones: `ROADMAP.md`. Current version: 0.1.0 (foundation only, makes
-no changes to the PC).
+Milestones: `ROADMAP.md`. Current version: 0.2.0 (apps: capture, status,
+plan, apply via winget). Profile format: `docs/profile.md`.
 
 ## Layout
 
 ```
 src/anniwin11/
-    cli.py            `AnniWin11` command; no subcommand -> TUI
-    system/           the ONLY code that touches Windows
+    cli.py            `AnniWin11` command; no subcommand -> TUI; exit codes
+    output.py         CLI rendering (named palette styles only)
+    models.py         Status, ItemState, Report, Action, Plan, results
+    profile.py        load / validate / render TOML profiles
+    engine.py         inspect -> plan -> apply -> verify across providers
+    providers/        base.py (contract), apps.py
+    catalog/          shipped data, e.g. apps.toml (capture ignore list)
+    system/           the ONLY code that touches Windows (winget.py, windows.py)
     tui/              Textual app, views, anniwin11.tcss
-tests/                pytest; conftest isolates %APPDATA% / %LOCALAPPDATA%
+tests/                pytest; conftest isolates %APPDATA% / %LOCALAPPDATA%;
+                      fakes.py has FakeWinget, used instead of the real one
 ```
 
 Shared code lives in the sibling repo `..\Anni` (package `anni`):
@@ -50,8 +57,24 @@ ruff format . ; ruff check . ; mypy ; pytest
 - `mypy --strict`, `ruff`, `pytest` must pass before a version is done.
 - SemVer, Keep a Changelog, conventional commit prefixes.
 
+## Adding an area (settings, debloat, ...)
+
+Implement `providers.base.Provider` (`capture`, `inspect`, `plan`,
+`apply`), put shipped data in `catalog/`, Windows access in `system/`
+behind a Protocol with a fake in `tests/fakes.py`, register the provider
+in `cli.build_engine`, extend `profile.py` and `docs/profile.md`. The
+engine verifies every action by inspecting again; never report success
+from the action's own result alone.
+
 ## Gotchas
 
+- Never run `AnniWin11 apply` against the real machine to test: it
+  installs software. Use the fakes; `capture`, `status` and `plan` are
+  read-only and safe.
+- Rich treats `[...]` as markup: escape user text with `rich.markup.escape`
+  and write a literal bracket as `\[` in the markup (`"\\["` in Python
+  source). Textual `Static` likewise: use `markup=False` for text that may
+  contain brackets (profile errors).
 - `NO_COLOR=1` in the environment makes Textual render greyscale; that is
   correct behaviour, not a theme bug.
 - A modal screen blocks app-level key bindings; forward them with

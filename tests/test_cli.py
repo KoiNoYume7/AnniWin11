@@ -16,9 +16,36 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import io
+from pathlib import Path
+
 import pytest
 
 from anniwin11 import __version__, cli
+from anniwin11.engine import Engine
+from anniwin11.profile import default_profile_path, load_profile
+from anniwin11.providers.apps import AppsProvider
+from anniwin11.system.winget import NO_PACKAGE_FOUND, WingetError
+
+from .fakes import FakeWinget
+
+
+@pytest.fixture
+def fake(monkeypatch: pytest.MonkeyPatch) -> FakeWinget:
+    """Every command runs against an in-memory winget."""
+    winget = FakeWinget.with_ids("Git.Git", "Extra.App", "Microsoft.VCRedist.2015+.x64")
+    monkeypatch.setattr(cli, "build_engine", lambda: Engine([AppsProvider(winget)]))
+    return winget
+
+
+def write_profile(tmp_path: Path, *ids: str) -> Path:
+    path = tmp_path / "p.toml"
+    entries = ", ".join(f'"{i}"' for i in ids)
+    path.write_text(f'[profile]\nname = "Test"\n[apps]\ninstall = [{entries}]\n', encoding="utf-8")
+    return path
+
+
+# ── basics ─────────────────────────────────────────────────────────────
 
 
 def test_version(capsys: pytest.CaptureFixture[str]) -> None:
@@ -33,7 +60,7 @@ def test_help_lists_every_command(capsys: pytest.CaptureFixture[str]) -> None:
         cli.main(["--help"])
     out = capsys.readouterr().out
     assert out.startswith("usage: AnniWin11")
-    for name in ("tui", *cli.PLANNED):
+    for name in ("tui", "capture", "status", "plan", "apply", *cli.PLANNED):
         assert name in out
 
 
@@ -41,7 +68,7 @@ def test_help_lists_every_command(capsys: pytest.CaptureFixture[str]) -> None:
 def test_planned_commands_say_when_they_arrive(
     command: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert cli.main([command]) == cli.EXIT_NOT_AVAILABLE
+    assert cli.main([command]) == cli.EXIT_USAGE
     err = capsys.readouterr().err
     assert "not available yet" in err
     assert cli.PLANNED[command][1] in err
@@ -59,3 +86,158 @@ def test_unknown_command_is_rejected() -> None:
     with pytest.raises(SystemExit) as exit_info:
         cli.main(["explode"])
     assert exit_info.value.code == 2
+
+
+# ── capture ────────────────────────────────────────────────────────────
+
+
+def test_capture_writes_default_profile(
+    fake: FakeWinget, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["capture", "--name", "Desk"]) == 0
+    profile = load_profile(default_profile_path())
+    assert profile.name == "Desk"
+    assert [s.id for s in profile.apps.install] == ["Extra.App", "Git.Git"]  # runtime left out
+    assert "Wrote" in capsys.readouterr().out
+
+
+def test_capture_refuses_to_overwrite(fake: FakeWinget, tmp_path: Path) -> None:
+    target = tmp_path / "mine.toml"
+    target.write_text("keep me", encoding="utf-8")
+    assert cli.main(["capture", "-o", str(target)]) == cli.EXIT_ERROR
+    assert target.read_text(encoding="utf-8") == "keep me"
+    assert cli.main(["capture", "-o", str(target), "--force"]) == 0
+    assert "Git.Git" in target.read_text(encoding="utf-8")
+
+
+# ── status / plan ──────────────────────────────────────────────────────
+
+
+def test_status_in_sync(
+    fake: FakeWinget, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_profile(tmp_path, "Git.Git", "Extra.App")
+    assert cli.main(["status", "-p", str(path)]) == 0
+    assert "matches the profile" in capsys.readouterr().out
+
+
+def test_status_reports_missing_and_extra(
+    fake: FakeWinget, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_profile(tmp_path, "Git.Git", "Zed.Zed")
+    assert cli.main(["status", "-p", str(path)]) == cli.EXIT_DIFFERENCES
+    out = capsys.readouterr().out
+    assert "1 missing" in out
+    assert "Zed.Zed" in out
+    assert "Extra.App" not in out  # only with --all
+    assert cli.main(["status", "-p", str(path), "--all"]) == cli.EXIT_DIFFERENCES
+    assert "Extra.App" in capsys.readouterr().out
+
+
+def test_status_without_profile_explains(
+    capsys: pytest.CaptureFixture[str], fake: FakeWinget
+) -> None:
+    assert cli.main(["status"]) == cli.EXIT_ERROR
+    assert "AnniWin11 capture" in capsys.readouterr().err
+
+
+def test_broken_profile_is_one_clear_line(
+    fake: FakeWinget, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "p.toml"
+    path.write_text("[apps]\ninstall = [5]\n", encoding="utf-8")
+    assert cli.main(["plan", "-p", str(path)]) == cli.EXIT_ERROR
+    err = capsys.readouterr().err
+    assert "entry 1" in err
+    assert "Traceback" not in err
+
+
+def test_missing_winget_is_reported(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def no_winget() -> Engine:
+        raise WingetError("winget was not found")
+
+    monkeypatch.setattr(cli, "build_engine", no_winget)
+    assert cli.main(["status", "-p", str(write_profile(tmp_path, "Git.Git"))]) == cli.EXIT_ERROR
+    assert "winget was not found" in capsys.readouterr().err
+
+
+def test_plan_lists_changes_without_making_them(
+    fake: FakeWinget, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_profile(tmp_path, "Zed.Zed")
+    assert cli.main(["plan", "-p", str(path)]) == 0
+    assert "Install Zed.Zed" in capsys.readouterr().out
+    assert fake.installs == []
+
+
+# ── apply ──────────────────────────────────────────────────────────────
+
+
+def test_apply_with_yes(
+    fake: FakeWinget, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_profile(tmp_path, "Git.Git", "Zed.Zed")
+    assert cli.main(["apply", "-p", str(path), "--yes"]) == 0
+    assert fake.installs == [("Zed.Zed", "winget")]
+    assert "1 of 1 done and verified" in capsys.readouterr().out
+
+
+def test_apply_reports_failures(
+    fake: FakeWinget, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake.outcomes["Bad.App"] = NO_PACKAGE_FOUND
+    path = write_profile(tmp_path, "Bad.App")
+    assert cli.main(["apply", "-p", str(path), "-y"]) == cli.EXIT_DIFFERENCES
+    assert "Failed" in capsys.readouterr().out
+
+
+def test_apply_refuses_without_terminal_or_yes(
+    fake: FakeWinget, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    path = write_profile(tmp_path, "Zed.Zed")
+    assert cli.main(["apply", "-p", str(path)]) == cli.EXIT_ERROR
+    assert fake.installs == []
+
+
+@pytest.mark.parametrize(("answer", "installed"), [("y\n", True), ("\n", False), ("no\n", False)])
+def test_apply_asks_first(
+    answer: str,
+    installed: bool,
+    fake: FakeWinget,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stdin = io.StringIO(answer)
+    stdin.isatty = lambda: True  # type: ignore[method-assign]
+    monkeypatch.setattr("sys.stdin", stdin)
+    path = write_profile(tmp_path, "Zed.Zed")
+    assert cli.main(["apply", "-p", str(path)]) == 0
+    assert bool(fake.installs) is installed
+
+
+def test_apply_nothing_to_do(
+    fake: FakeWinget, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_profile(tmp_path, "Git.Git")
+    assert cli.main(["apply", "-p", str(path)]) == 0
+    assert "Nothing to do" in capsys.readouterr().out
+
+
+def test_apply_treats_closed_input_as_no(
+    fake: FakeWinget,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stdin = io.StringIO("")  # EOF straight away
+    stdin.isatty = lambda: True  # type: ignore[method-assign]
+    monkeypatch.setattr("sys.stdin", stdin)
+    path = write_profile(tmp_path, "Zed.Zed")
+    assert cli.main(["apply", "-p", str(path)]) == 0
+    assert fake.installs == []
+    out = capsys.readouterr().out
+    assert "[y/N]" in out
+    assert "Nothing changed" in out

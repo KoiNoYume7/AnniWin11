@@ -1,0 +1,76 @@
+# AnniWin11 - declarative Windows 11 setup, sync and backup
+# Copyright (C) 2026 KoiNoYume7
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Installed packages that 'AnniWin11 capture' leaves out of a new profile
+# and 'AnniWin11 status' never reports as extra.
+#
+# These are runtimes and system components: apps install them on their own,
+# or Windows ships them. Listing them in a profile only adds noise.
+# Patterns use * as a wildcard and ignore case.
+
+[[ignore]]
+pattern = "Microsoft.VCRedist.*"
+reason = "Visual C++ runtimes, installed by the apps that need them"
+
+[[ignore]]
+pattern = "Microsoft.VCLibs.*"
+reason = "Visual C++ runtime for Store apps"
+
+[[ignore]]
+pattern = "Microsoft.UI.Xaml.*"
+reason = "UI framework for Store apps"
+
+[[ignore]]
+pattern = "Microsoft.WindowsAppRuntime.*"
+reason = "Windows App SDK runtime"
+
+[[ignore]]
+pattern = "Microsoft.DotNet.DesktopRuntime.*"
+reason = ".NET runtime, installed by the apps that need it"
+
+[[ignore]]
+pattern = "Microsoft.DotNet.Runtime.*"
+reason = ".NET runtime, installed by the apps that need it"
+
+[[ignore]]
+pattern = "Microsoft.DotNet.AspNetCore.*"
+reason = "ASP.NET Core runtime, installed by the apps that need it"
+
+[[ignore]]
+pattern = "Microsoft.DotNet.Native.*"
+reason = ".NET Native runtime for Store apps"
+
+[[ignore]]
+pattern = "Microsoft.DirectX"
+reason = "DirectX runtime, installed by games"
+
+[[ignore]]
+pattern = "Microsoft.XNARedist"
+reason = "XNA runtime, installed by games"
+
+[[ignore]]
+pattern = "Microsoft.AppInstaller"
+reason = "winget itself, part of Windows 11"
+
+[[ignore]]
+pattern = "Microsoft.Edge"
+reason = "part of Windows 11"
+
+[[ignore]]
+pattern = "Microsoft.EdgeWebView2Runtime"
+reason = "part of Windows 11"

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "anniwin11"
-version = "0.1.0"
+version = "0.2.0"
 description = "Describe how a Windows 11 PC should look, then make it so: setup, sync and backup"
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -18,7 +18,8 @@ classifiers = [
     "Programming Language :: Python :: 3",
 ]
 dependencies = [
-    "anni>=0.1,<0.2",
+    "anni>=0.2,<0.3",
+    "rich>=13",
     "textual>=8.0,<9",
 ]
 
@@ -41,6 +42,7 @@ include = ["anniwin11*"]
 [tool.setuptools.package-data]
 "anniwin11" = ["py.typed"]
 "anniwin11.tui" = ["*.tcss"]
+"anniwin11.catalog" = ["*.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

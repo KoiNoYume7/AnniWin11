@@ -7,19 +7,19 @@ Windows settings you prefer, the bloat you never want to see, the configs
 you back up. It compares the PC to that profile and closes the gap, on a
 fresh install or any day after.
 
-> **Status: 0.1.0, pre-alpha.** This release is the foundation: the
-> command, the terminal interface and the theming. It does not change
-> anything on your PC yet. See the [roadmap](ROADMAP.md) for what lands
-> when.
+> **Status: 0.2.0, pre-alpha.** Apps work end to end: capture them into a
+> profile, see what is missing, install it. Windows settings, debloat and
+> backups follow; see the [roadmap](ROADMAP.md).
 
-## What it will do
+## What it does
 
 | | Command | |
 |---|---|---|
 | Capture | `AnniWin11 capture` | Write a profile from this PC. |
 | Status | `AnniWin11 status` | Show what differs from the profile. |
-| Apply | `AnniWin11 apply` | Fix the differences, after showing the plan and asking once. |
-| Backup | `AnniWin11 backup` / `restore` | App configs and folders to a local or external drive, checksummed. |
+| Plan | `AnniWin11 plan` | List the changes `apply` would make. |
+| Apply | `AnniWin11 apply` | Make them, after showing the plan and asking once. |
+| Backup | `AnniWin11 backup` / `restore` | *Coming in 0.5.0.* App configs and folders to a local or external drive, checksummed. |
 
 A fresh install is just `apply` on a new PC. Nothing is changed without a
 plan you have seen, and every change is checked again afterwards.
@@ -38,13 +38,41 @@ AnniWin11
 
 A standalone `AnniWin11.exe` that needs no Python arrives with 0.6.0.
 
+## Quick start
+
+```powershell
+AnniWin11 capture          # write %APPDATA%\AnniWin11\profile.toml from this PC
+notepad $env:APPDATA\AnniWin11\profile.toml   # review, trim, add apps
+AnniWin11 status           # what is missing?
+AnniWin11 apply            # install it (asks first)
+```
+
+On a new PC: copy your profile over, then `AnniWin11 apply -p profile.toml`.
+The profile format is described in [docs/profile.md](docs/profile.md).
+
 ## Usage
 
 ```
-AnniWin11              open the terminal interface
-AnniWin11 --help       list the commands
-AnniWin11 --version
+AnniWin11                        open the terminal interface
+AnniWin11 capture [-o FILE] [--name NAME] [--force]
+AnniWin11 status  [-p FILE] [--all]
+AnniWin11 plan    [-p FILE]
+AnniWin11 apply   [-p FILE] [--yes]
+AnniWin11 --help | --version | --verbose
 ```
+
+Apps are installed with winget, silently, from the `winget` or `msstore`
+source. AnniWin11 never uninstalls anything.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Success; for `status`: nothing is missing |
+| 1 | `status`: something is missing; `apply`: an action failed |
+| 2 | Wrong usage, or a command that is not available yet |
+| 3 | Profile or system problem (no profile, invalid profile, winget missing) |
+| 130 | Stopped with Ctrl+C |
 
 ### Keys
 
@@ -60,7 +88,8 @@ AnniWin11 --version
 ## Colour palettes
 
 Colours are not part of AnniWin11's code. They come from palettes in the
-shared `anni` package, and you can add your own:
+shared `anni` package, for the interface and the command output alike.
+You can add your own:
 
 1. Press `F4` to see the current palette and the file it comes from.
 2. Copy that file into `%APPDATA%\Anni\palettes\` and change the hex values
@@ -73,6 +102,7 @@ The chosen palette is remembered and shared by every Anni tool.
 
 | What | Where |
 |---|---|
+| Your profile (default) | `%APPDATA%\AnniWin11\profile.toml` |
 | Logs | `%LOCALAPPDATA%\AnniWin11\logs\` |
 | Shared settings, your palettes | `%APPDATA%\Anni\` |
 

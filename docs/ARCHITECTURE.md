@@ -70,18 +70,22 @@ include = ["%APPDATA%\\Code\\User\\settings.json"]
 ```
 src/anniwin11/
     cli.py             argparse front-end; no subcommand opens the TUI
-    models.py          Profile, Item, Status, Action, Plan        (0.2)
-    profile.py         load, validate, write TOML profiles        (0.2)
-    engine.py          inspect -> plan -> confirm -> apply -> verify  (0.2)
+    output.py          how the CLI presents reports, plans, results
+    models.py          Status, ItemState, Report, Action, Plan, ApplyOutcome
+    profile.py         load, validate, write TOML profiles
+    engine.py          inspect -> plan -> apply -> verify
     journal.py         resumable step log                         (0.6)
-    providers/         one per area, same contract:               (0.2+)
-        capture() -> profile section
-        inspect() -> item statuses
-        plan()    -> actions
-        apply()   -> verified result
-    catalog/           shipped settings and debloat definitions   (0.3)
+    providers/         one per area, same contract (base.Provider):
+        capture() -> profile section filled from the machine
+        inspect() -> item statuses (ok / missing / extra)
+        plan()    -> actions for the missing items
+        apply()   -> one action; the engine verifies it by inspecting again
+        apps.py            winget / msstore
+    catalog/           shipped data: apps.toml now; settings, debloat (0.3)
     backup/            manifest, copy, SHA-256 verify, restore    (0.5)
-    system/            the only code that touches Windows         (0.2+)
+    system/            the only code that touches Windows
+        winget.py          `winget export` JSON + silent installs
+        windows.py         version detection
     tui/               Textual app, views, stylesheet
 tests/                 pytest; fakes for every system interface
 ```
