@@ -1,0 +1,132 @@
+/*
+ * AnniWin11 - declarative Windows 11 setup, sync and backup
+ * Copyright (C) 2026 KoiNoYume7
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+/*
+ * Layout and structure only. Colours come exclusively from theme
+ * variables ($primary, $surface, $text-muted, $border, ...), which the
+ * active Anni palette fills in. Never put a hex value in this file:
+ * edit the palette instead (F4 shows it, F3 reloads it).
+ */
+
+Screen {
+    background: $background;
+    color: $foreground;
+}
+
+/* ── Top bar ─────────────────────────────────────────── */
+
+#topbar {
+    dock: top;
+    height: 3;
+    padding: 1 2 0 2;
+    background: $background;
+    border-bottom: hkey $border-blurred;
+}
+
+#brand {
+    width: auto;
+    padding-right: 3;
+    color: $primary;
+}
+
+#machine {
+    width: 1fr;
+    color: $text-muted;
+}
+
+#palette-name {
+    width: auto;
+    color: $secondary;
+}
+
+/* ── Navigation ──────────────────────────────────────── */
+
+#nav {
+    width: 24;
+    height: 1fr;
+    padding: 1 0;
+    background: $background;
+    border: none;
+    border-right: vkey $border-blurred;
+}
+
+#nav:focus {
+    border: none;
+    border-right: vkey $border;
+}
+
+#nav > .option-list--option {
+    color: $text-muted;
+    padding: 0 1;
+}
+
+#nav > .option-list--option-highlighted {
+    color: $primary;
+    background: $panel;
+    text-style: bold;
+}
+
+/* ── Views ───────────────────────────────────────────── */
+
+#views {
+    width: 1fr;
+    height: 1fr;
+}
+
+.view {
+    padding: 1 3;
+    background: $background;
+}
+
+.view-title {
+    color: $foreground;
+    text-style: bold;
+    padding-bottom: 1;
+}
+
+.card {
+    height: auto;
+    margin-bottom: 1;
+    padding: 1 2;
+    background: $surface;
+    border-left: tall $border-blurred;
+}
+
+.card:hover {
+    border-left: tall $primary;
+}
+
+.card-title {
+    color: $secondary;
+    text-style: bold;
+    padding-bottom: 1;
+}
+
+.card-body {
+    color: $foreground;
+}
+
+.coming-soon .card-title {
+    color: $warning;
+}
+
+.coming-soon .card-body {
+    color: $text-muted;
+}

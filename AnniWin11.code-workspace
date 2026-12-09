@@ -1,8 +1,12 @@
 {
 	"folders": [
 		{
-			"name": "AnniWin11 (main)",
+			"name": "AnniWin11",
 			"path": "."
+		},
+		{
+			"name": "Anni (shared)",
+			"path": "../Anni"
 		},
 		{
 			"name": "AnniWin11 (backup)",
@@ -11,15 +15,27 @@
 	],
 	"extensions": {
 		"recommendations": [
+			"ms-python.python",
+			"charliermarsh.ruff",
+			"ms-python.mypy-type-checker",
 			"starlitxiling.bak-syntax-highlighter"
 		]
 	},
 	"settings": {
 		"files.exclude": {
-			"**/.git": false
+			"**/.git": false,
+			"**/__pycache__": true,
+			"**/.mypy_cache": true,
+			"**/.ruff_cache": true,
+			"**/.pytest_cache": true,
+			"**/*.egg-info": true
+		},
+		"python.defaultInterpreterPath": "${workspaceFolder:AnniWin11}/.venv/Scripts/python.exe",
+		"[python]": {
+			"editor.defaultFormatter": "charliermarsh.ruff",
+			"editor.formatOnSave": true
 		},
 		"workbench.startupEditor": "readme",
-		"workbench.editor.restoreViewState": true,
-		"powershell.cwd": "AnniWin11 (main)"
+		"workbench.editor.restoreViewState": true
 	}
 }

@@ -1,371 +1,109 @@
 # Architecture
 
-Technical architecture overview for AnniWin11.
+## Idea
 
-For the long-term design vision, see [VISION.md](VISION.md).
+A **profile** describes how a Windows 11 machine should look. AnniWin11
+compares the machine to it and closes the gap.
 
----
+| Job | Command | How it works |
+|---|---|---|
+| Capture | `AnniWin11 capture` | Scan this PC and write a profile from it. |
+| Sync | `AnniWin11 status`, `AnniWin11 apply` | Show what differs from the profile, then fix it. |
+| Fresh install | `AnniWin11 apply` on a new PC | The same sync, starting from a bare machine. No separate code path. |
+| Backup / restore | `AnniWin11 backup`, `AnniWin11 restore` | Copy app configs and chosen folders to a local or external drive, with a manifest and checksums. |
 
-## Overview
+Because a fresh install is a sync from an empty machine, there is one
+engine to make reliable instead of several.
 
-AnniWin11 is a PowerShell 7+ automation suite for Windows 11 post-install setup. It follows a two-phase model per application: **install** (via winget/internet/local/terminal) then **config restore** (raw file copy from backup store).
+## Principles
 
-The project is evolving from a personal setup script into a general-purpose public tool with automated app detection, config discovery, and a community-maintained lookup table. This document covers both the current architecture (v0.1.x) and planned additions.
+1. **One entry point.** `AnniWin11` with a subcommand is the CLI;
+   without one it opens the Textual TUI. `install.ps1` only exists to get
+   the tool onto a fresh machine.
+2. **Nothing changes without asking.** `status` and `plan` never write.
+   `apply` shows the full plan and asks once.
+3. **Pure core, thin system layer.** Everything that touches Windows
+   (winget, registry, AppX, services, scheduled tasks, elevation) lives
+   behind small interfaces in `anniwin11/system/`. The core works on data
+   only, so it is tested with in-memory fakes on any machine, without
+   admin rights.
+4. **Every change is verified.** An action counts as done only once a
+   fresh check of the machine confirms it.
+5. **Resumable.** A journal records every step, so a reboot, crash or
+   Ctrl+C continues where it stopped.
+6. **Tweaks are data.** Windows settings and debloat entries live in a
+   shipped catalog (id, description, registry values, risk, reversible or
+   not). A profile only lists catalog ids, so people can review and extend
+   the catalog without reading Python.
+7. **Nothing written into the repository at runtime.** Logs, state and
+   journals go to `%LOCALAPPDATA%\AnniWin11\`. Profiles live wherever the
+   user keeps them.
 
-## Entry Point
+## Profile format
 
-Two generations of entry points coexist (v2 is in development on `dev`):
+One human-editable TOML file, validated with readable error messages.
 
-```
-v1 (stable):  setup.bat (archived -> .local/archive/bats/)
-                -> UAC elevation check
-                -> PowerShell 7 bootstrap (install if missing)
-                -> Launch src/Main.ps1 via pwsh   (interactive menu)
-                (run `pwsh -File src\Main.ps1` elevated directly)
+```toml
+[profile]
+name = "Desktop"
 
-v2 (dev):     anni.bat
-                -> UAC elevation check
-                -> bootstrap.ps1 (Windows PowerShell 5.1: admin + winget
-                   checks, installs/locates pwsh 7)
-                -> AnniWin11.ps1 via pwsh  (converged orchestrator,
-                   reads config/machine.psd1)
-```
+[apps]
+install = [
+  "Microsoft.PowerShell",
+  "Git.Git",
+  { id = "9NKSQGP7F2NH", source = "msstore" },
+]
 
-## Directory Layout
+[settings]
+enable = ["explorer.show-file-extensions", "taskbar.align-left"]
 
-```
-AnniWin11/
-  anni.bat               converged entry (batch, elevation -> bootstrap.ps1)
-  AnniWin11.ps1          converged orchestrator (pwsh 7, unified config)
-  setup.bat/setup-v2.bat archived in .local/archive/bats/
-  bootstrap.ps1          (v2) PS 5.1 bootstrap: winget + PS7 -> Invoke-Setup.ps1
-  Invoke-Setup.ps1       (v2) Phase orchestrator
-  src/                   v1 user-facing scripts (orchestration, features)
-  lib/                   Reusable modules and helpers (v1 modules + v2 dot-sourced libs)
-  modules/               (v2) Phase.*.ps1 phase modules
-  profile/               (v2) Declarative *.psd1 manifests (source of truth for a run)
-  config/                v1 configuration files (examples committed, generated gitignored)
-  docs/                  Documentation (architecture, vision)
-  logs/                  Runtime log files (gitignored)
-  state.json             (v2 runtime) Resume state, gitignored
-```
+[debloat]
+remove = ["Microsoft.BingNews"]
 
----
-
-## Module Architecture
-
-### lib/AnniLog.psm1
-
-Reusable logging module. No AnniWin11-specific logic.
-
-- **State**: module-scoped hashtable (`$script:AnniLogState`)
-- **Levels**: ERROR (0), WARNING (1), INFO (2), SUCCESS (2), DEBUG (3)
-- **Output**: coloured console via `Write-Host` + timestamped append to log file
-- **Lifecycle**: `Initialize-AnniLog` -> `Write-AnniLog` (repeated) -> `Close-AnniLog`
-- **Stopwatch**: optional, started on init, elapsed time logged on close
-
-### lib/AnniLogo.psm1
-
-Reusable ASCII art renderer. No AnniWin11-specific content.
-
-- **Input**: array of strings (`$AsciiLines`), start/end colour hashtables
-- **Rendering**: per-character ANSI 24-bit colour escape sequences
-- **Gradient**: horizontal linear interpolation between two RGB colours
-
-### lib/Config.ps1
-
-Dot-sourced helper (not a module). Provides:
-
-- **`Get-ProjectRoot`** -- resolves repo root from `$PSScriptRoot`
-- **`Get-ConfigPath`** / **`Get-LogPath`** -- resolve paths relative to project root
-- **`Read-JsoncFile`** -- strips JSONC comments (block + line + inline) then parses
-- **`Read-JsonFile`** -- plain JSON reader
-- **`Resolve-BackupPath`** -- expands path tokens (`appdata`, `localappdata`, `programdata`, `absolute`) to full filesystem paths. The `absolute` type expands environment variables (e.g. `%USERPROFILE%`) via `ExpandEnvironmentVariables`.
-
----
-
-## Config File Convention
-
-| File | Format | Committed | Purpose |
-|------|--------|-----------|---------|
-| `*_example.jsonc` | JSONC | Yes | Documented templates and community lookup table |
-| `*.json` | JSON | No (gitignored) | Runtime config, generated by `GenerateConfigs.ps1` |
-| `backup_store.json` | JSON | No | Persists user-chosen backup drive path |
-| `backup_manifest.json` | JSON | No (in backup store) | Timestamps and inventory of last backup |
-| `ignored_apps.json` | JSON | No | Permanently ignored apps during detection |
-| `project_config.json` | JSON | No (gitignored) | Project-level settings and flags (log level, size limits, backup flags). Added v0.2.0. |
-
----
-
-## Script Responsibilities
-
-| Script | Status | Role |
-|--------|--------|------|
-| `Main.ps1` | Current | Interactive menu, orchestrates all other scripts |
-| `InstallApps.ps1` | Current | Reads `apps.json`, installs via winget/internet/local/terminal |
-| `WinSettings.ps1` | Current | Reads `settings.json`, applies registry-based Windows settings |
-| `Pin-TaskbarApp.ps1` | Current | Reads `taskbar_apps` from `settings.json`, generates LayoutModification.xml |
-| `BackupConfigs.ps1` | Current | Reads `app_configs.json`, copies app configs to backup store |
-| `RestoreConfigs.ps1` | Current | Reads `app_configs.json` + backup manifest, restores configs post-install |
-| `DetectApps.ps1` | Current | Compares `winget list` against `apps.json`, prompts user to add missing |
-| `DriveSetup.ps1` | Current | Interactive drive selector, writes `backup_store.json` |
-| `GenerateConfigs.ps1` | Current | Interactive config file generator from example templates |
-| `BootstrapPwsh7.ps1` | Current | Checks for / installs PowerShell 7, relaunches script under pwsh |
-| `ScanApps.ps1` | Current (v0.4.0) | Dual-scan app detection (winget + Start Menu) |
-| `ScanConfigs.ps1` | Current (v0.5.0) | Three-tier config path discovery |
-
----
-
-## v2 Orchestrator (in development -- `dev` branch)
-
-A second-generation, declarative entry path. Where v1 is an interactive menu
-of imperative scripts, v2 is a plan-then-execute pipeline: each phase describes
-what it *would* do, the user confirms once, then enabled phases run in order.
-
-### Phase module contract (`modules/Phase.<Name>.ps1`)
-
-Each phase module exports two functions:
-
-| Function | Signature | Returns / effect |
-|----------|-----------|------------------|
-| `Get-<Name>Plan` | `-Manifest <obj>` | `@{ Title; Items[]; Risk }` for the preflight table |
-| `Invoke-<Name>Phase` | `-Manifest <obj> [-DryRun]` | Executes; throws on hard failure |
-
-`Invoke-Setup.ps1` registers phases in an ordered `$registry` (name -> manifest
-path + plan/run function names), loads `profile/setup.psd1`, and runs each
-phase whose `Phases.<Name> = $true` and which appears in `PhaseOrder`.
-
-### Manifests (`profile/*.psd1`)
-
-PowerShell data files are the declarative source of truth for a run:
-
-| File | Consumed by | Contents |
-|------|-------------|----------|
-| `setup.psd1` | Orchestrator + Backup phase | `Phases` toggles, `PhaseOrder`, `MinLogLevel`, `Backup.LocalPath`/`Remote`(`KeyPath`)/`Sources` |
-| `apps.psd1` | Phase.Apps | winget IDs by category (string or `@{Id;Args}`) |
-| `settings.psd1` | Phase.WinSettings | Human-friendly OS settings (`$null` = leave untouched) |
-| `debloat.psd1` | Phase.Debloat | AppX name patterns to remove + deprovision |
-| `devenv.psd1` | Phase.DevEnv | git identity/defaults, SSH key, VS Code extensions, runtimes, Terminal settings, pwsh profile |
-| `accounts.psd1` | Phase.Accounts | Optional local account (e.g. school standard account) |
-
-Unlike v1's `config/*.json` convention, the manifests are **committed** -- they
-are the reviewable source of truth, and `Phase.Backup` snapshots them into
-each backup.
-
-### Backup remote mechanics (`modules/Phase.Backup.ps1`)
-
-When `Backup.Remote.Enabled`, the phase streams `tar.gz` archives over SSH
-(`tar | ssh "cat > file"` via `cmd.exe` — PowerShell pipelines can corrupt
-binary stdout). Details that matter:
-
-- **Auth**: `Backup.Remote.KeyPath` is passed as `ssh -i` when set (deploy
-  once via `tools/Deploy-BackupKey.ps1`). A BatchMode probe runs first;
-  success pins `-o BatchMode=yes` so the run can never prompt (required for
-  unattended `-Yes` runs). Without key auth, a ControlMaster mux socket
-  keeps it to ONE password prompt per run.
-- **Verification**: after every push the archive is read back end-to-end
-  (`tar -tzf` full stream + `wc -c` bytes + entry count vs the local file
-  count). A truncated/corrupt upload fails the phase.
-- **Strict**: any failed push or failed verification fails the whole phase
-  after all archives are attempted — a partial backup never reports success.
-- **Manifest**: `backup-manifest-<stamp>.json` is pushed last so a restore
-  flow can enumerate the set before touching it.
-
-### v2 libs (`lib/*.ps1`, dot-sourced, PS 5.1 + 7 compatible)
-
-| File | Role |
-|------|------|
-| `Log.ps1` | Compatibility shim over `AnniLog.psm1`: `Initialize-/Write-/Stop-Log`, `Write-Section`; levels map STEP→INFO, OK→SUCCESS, WARN→WARNING |
-| `State.ps1` | `state.json` at repo root: `Get/ Save-SetupState`, `Test-/Set-PhaseComplete`, `Clear-SetupState` (gitignored) |
-| `Preflight.ps1` | `Show-PlanSection` (risk items in yellow), `Confirm-Preflight` gate, `Read-YesNo` (`abort` throws `AnniAbort`) |
-| `Elevation.ps1` | `Test-Admin`, `Register-/Unregister-ResumeTask` (logon scheduled task `AnniWin11-Resume`), `Request-Reboot` |
-| `Winget.ps1` | `Test-WingetInstalled`, `Install-WingetApp` (idempotent; returns `installed/present/failed/dryrun`) |
-
-### Run model
-
-```
-Invoke-Setup.ps1
-  1. Load libs + all modules/Phase.*.ps1
-  2. Read profile/setup.psd1 -> enabled phases (toggled AND in PhaseOrder)
-  3. Preflight: call each phase's Get-*Plan -> render risk table
-  4. One Confirm-Preflight gate (auto-confirmed by -DryRun / -Yes / -Resume)
-  5. Run pending phases; Set-PhaseComplete persists state.json after each
-  6. Clean finish: Unregister-ResumeTask + Clear-SetupState
+[backup]
+destination = "E:\\AnniBackup"
+include = ["%APPDATA%\\Code\\User\\settings.json"]
 ```
 
-- **Idempotent**: every phase skips work already done (winget presence checks,
-  registry read-before-write, existing user/SSH key detection).
-- **Resumable**: `state.json` survives crashes/reboots; `Request-Reboot`
-  registers a logon task that relaunches with `-Resume`.
-- **Dry-run**: `-DryRun` previews every action end-to-end with no writes.
-- **Phase filter**: `-Only <Name>` narrows a run to specific enabled phases
-  (e.g. `-Only Backup` for a backup pass without touching other phases).
-- **Scope note**: v2 is currently a *personal* provisioner (dev environment,
-  school account isolation, RPi4 backup target) rather than the general-purpose
-  tool described by the v1 docs. Convergence between the two generations is an
-  open design question tracked in `.local/cleanup-plan.md` (Phase E).
-
-### Manual run
-
-```powershell
-anni.bat                          # elevated entry (forwards args)
-anni.bat -Only Backup             # run a single enabled phase
-pwsh -File AnniWin11.ps1 -DryRun  # preview only, no changes
-```
-
-### v0.9.0 Convergence layer (in development)
-
-The converged product is built around one generated artifact:
-**`config/machine.psd1`** — the unified machine config (generated locally,
-gitignored; `config/machine_example.psd1` is the shipped template). It
-absorbs what used to live in v1 `config/*.json` and v2 `profile/*.psd1`:
-apps by free-form `Categories` + `Ignore`, `ConfigPaths`, `Settings`,
-`Accounts`, `DevEnv`, `Backup` (local + SSH remote), `Sources`/`Debloat`/
-`Wipe`, and `Script` options.
-
-Two libs implement it (dot-sourced, PS 5.1 + 7 safe):
-
-| File | Role |
-|------|------|
-| `lib/MachineConfig.ps1` | Schema skeleton, load/save (psd1 serializer), canonical hashing, per-section hashes, tier map |
-| `lib/Verify.ps1` | The verification interlock: embedded hash integrity, local marker, tier-aware drift, `Test-FastModeAllowed` gate |
-
-**Verification model** (safety interlock for the unattended pipeline):
-
-- `Verified.Hash` = SHA256 of the canonical config body — embedded in the
-  file so it travels into backups and onto fresh machines. ANY hand edit
-  invalidates it.
-- `config/.verify-marker.json` = local marker recording "reviewed on this
-  machine" — the second factor. Not committed.
-- **Tiers**: `Sources`/`Debloat`/`Wipe` = L3 strict · `Settings`/`Accounts`/
-  `DevEnv`/`Backup`/`Script` = L2 · `Apps`/`ConfigPaths` = L1.
-- Drift is file drift (sections changed since verify). Environment drift
-  (new apps on the machine) is the generator/rescan layer, planned later.
-
-`tools/ConvertTo-MachineConfig.ps1` bridges the legacy files into
-`machine.psd1`. `tests/Test-MachineConfig.ps1` is the test bed
-(hash determinism, edit→unverify, drift tiers, marker gate).
-
----
-
-## Two-Phase App Lifecycle
+## Layout
 
 ```
-Pre-reinstall:  BackupConfigs.ps1  -> snapshot config files to backup store
-Post-reinstall: InstallApps.ps1    -> install software
-                RestoreConfigs.ps1 -> copy config files back from backup store
+src/anniwin11/
+    cli.py             argparse front-end; no subcommand opens the TUI
+    models.py          Profile, Item, Status, Action, Plan        (0.2)
+    profile.py         load, validate, write TOML profiles        (0.2)
+    engine.py          inspect -> plan -> confirm -> apply -> verify  (0.2)
+    journal.py         resumable step log                         (0.6)
+    providers/         one per area, same contract:               (0.2+)
+        capture() -> profile section
+        inspect() -> item statuses
+        plan()    -> actions
+        apply()   -> verified result
+    catalog/           shipped settings and debloat definitions   (0.3)
+    backup/            manifest, copy, SHA-256 verify, restore    (0.5)
+    system/            the only code that touches Windows         (0.2+)
+    tui/               Textual app, views, stylesheet
+tests/                 pytest; fakes for every system interface
 ```
 
----
+## The shared `anni` package
 
-## Detection Pipeline (implemented -- v0.4.0+)
+Lives in `..\Anni`, imported as `anni`. AnniWin11 uses:
 
-```
-ScanApps.ps1
-  Source 1: winget list  -> Name, Id, Source (winget/msstore/manual)
-  Source 2: Start Menu   -> .lnk resolution via WScript.Shell COM
-  Deduplication          -> prefer winget entry, enrich with Start Menu metadata
-       |
-       v
-GenerateConfigs.ps1      -> user categorises: MainApps / AdditionalApps / Tools / Ignore
-       |                    writes apps.json
-       v
-ScanConfigs.ps1
-  Tier 1: Lookup table   -> app_configs_example.jsonc (fast path)
-  Tier 2: Fuzzy AppData  -> name matching in %APPDATA%, %LOCALAPPDATA%, %PROGRAMDATA%
-  Tier 3: Install dir    -> config file patterns in app install directory
-       |
-       v
-User confirmation        -> accept/reject fuzzy matches
-       |
-       v
-Write app_configs.json
-```
+- `anni.palette`: colour palettes as plain TOML files, one per palette.
+  Changing a colour means editing one hex value in one file.
+- `anni.tui`: `AnniApp`, a Textual `App` base class that registers every
+  palette as a theme, remembers the last one used, and cycles through
+  them with `F2`. Stylesheets refer only to theme variables, never to hex
+  values, so a palette change restyles everything.
+- `anni.paths`: per-app folders under `%LOCALAPPDATA%`.
+- `anni.log`: logging set up the same way in every Anni tool.
 
----
+## Quality bar
 
-## Three-Tier Config Discovery (implemented -- v0.5.0)
-
-**Tier 1: Community lookup table**
-- Check `app_configs_example.jsonc` for a known mapping by app name
-- If found, use directly -- no scanning needed
-- This is the fast path; the more apps the community contributes, the fewer fuzzy matches
-
-**Tier 2: Fuzzy AppData scan**
-- Scan `%APPDATA%`, `%LOCALAPPDATA%`, `%PROGRAMDATA%` for folders matching the app name
-- Matching: exact name > name contains > contained within
-- Filter: skip folders > configurable size limit (default 100MB)
-- Exclusions: Temp, Cache, CrashDumps, logs, node_modules, npm-cache, pip, pnpm
-- Skip folders last modified > 2 years ago
-- Present candidates to user for confirmation
-
-**Tier 3: Install directory scan**
-- Check the app's install directory for config files
-- Look for: `*.json`, `*.ini`, `*.cfg`, `*.xml`, `*.db`, `*.sqlite`
-- Skip `bin/`, `lib/` subdirectories
-- Same size and exclusion filters as Tier 2
-
----
-
-## Security Model
-
-### Current (v0.1.x)
-
-- **DPAPI**: Browser saved passwords and session cookies are encrypted with machine-specific keys. They cannot be restored across Windows reinstalls. Documented and warned at runtime.
-- **UAC**: `anni.bat` requests elevation. Scripts that modify system-level settings (device name, dev mode) require admin rights.
-- **No credential storage**: AnniWin11 never stores or transmits passwords, API keys, or session tokens.
-
-### Planned (v0.9.0)
-
-Full security hardening:
-
-1. **No symlink following** -- check `(Get-Item $path).LinkType` before any operation
-2. **Path traversal prevention** -- validate user-provided paths with `Resolve-Path`
-3. **Private key detection** -- warn (never include) files matching `*.key`, `*.pem`, `*.pfx`, `*.p12`, `id_rsa*`, `id_ed25519*`, `*.ppk`
-4. **No execution of discovered files** -- ScanApps and ScanConfigs read metadata only
-5. **Audit logging** -- all skipped items during scanning logged at DEBUG level
-6. **Size limits** -- check available space before backup, warn if < 20% free
-7. **Backup integrity** -- SHA256 checksum per file in `backup_manifest.json`, verified on restore
-
----
-
-## Path Token System
-
-Used in `app_configs.json` to define where each app stores its config:
-
-| Token | Resolves to |
-|-------|-------------|
-| `appdata` | `%APPDATA%` (typically `C:\Users\X\AppData\Roaming`) |
-| `appdata_roaming` | Same as `appdata` |
-| `localappdata` | `%LOCALAPPDATA%` (typically `C:\Users\X\AppData\Local`) |
-| `programdata` | `%PROGRAMDATA%` (typically `C:\ProgramData`) |
-| `absolute` | Path with environment variables expanded (e.g. `%USERPROFILE%\.gitconfig`) |
-
----
-
-## Data Flow
-
-### Pre-Reinstall (Backup)
-
-```
-User -> Main.ps1 -> BackupConfigs.ps1
-                      |
-                      +-> Read app_configs.json
-                      +-> For each app: resolve path -> robocopy to backup store
-                      +-> winget export -> backup store
-                      +-> Write backup_manifest.json
-```
-
-### Post-Reinstall (Restore)
-
-```
-User -> Main.ps1 -> InstallApps.ps1
-                      |
-                      +-> Read apps.json
-                      +-> For each app: install via winget/internet/local/terminal
-                 -> RestoreConfigs.ps1
-                      |
-                      +-> Read app_configs.json + backup_manifest.json
-                      +-> For each app: copy config files from backup store
-                      +-> DPAPI warning for browser configs
-```
+- Python 3.11+, Textual, `tomllib` / `tomli-w`.
+- `ruff` (lint and format), `mypy --strict`, `pytest` with
+  `pytest-asyncio`; Textual views tested with `App.run_test()`.
+- GitHub Actions on `windows-latest` runs all three on every push.
+- Every source file carries the GPL-3.0 header; a test enforces it.
+- Keep a Changelog, SemVer, conventional commits.

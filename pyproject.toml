@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anniwin11"
+version = "0.1.0"
+description = "Describe how a Windows 11 PC should look, then make it so: setup, sync and backup"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "KoiNoYume7" }]
+requires-python = ">=3.11"
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Environment :: Console",
+    "Operating System :: Microsoft :: Windows :: Windows 11",
+    "Programming Language :: Python :: 3",
+]
+dependencies = [
+    "anni>=0.1,<0.2",
+    "textual>=8.0,<9",
+]
+
+[project.optional-dependencies]
+dev = [
+    "mypy>=1.13",
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
+    "textual-dev",
+]
+
+[project.scripts]
+AnniWin11 = "anniwin11.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["anniwin11*"]
+
+[tool.setuptools.package-data]
+"anniwin11" = ["py.typed"]
+"anniwin11.tui" = ["*.tcss"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF", "PTH", "N"]
+
+[tool.mypy]
+strict = true
+files = ["src"]

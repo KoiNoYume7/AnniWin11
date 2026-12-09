@@ -1,129 +1,48 @@
-# Contributing to AnniWin11
+# Contributing
 
-Thank you for your interest in contributing. The easiest way to help is by adding
-app config paths to the community lookup table -- see below.
+Thanks for your interest in AnniWin11.
 
----
+## Set up
 
-## Requirements
-
-- **PowerShell 7+** -- all scripts must run under `pwsh`
-- **Windows 11** -- this project targets Windows 11 only
-
-## Getting Started
-
-1. Fork and clone the repository.
-2. Open the workspace file `AnniWin11.code-workspace` in VS Code.
-3. Copy example config files from `config/*_example.jsonc` to `config/*.json` (or run `src/GenerateConfigs.ps1`).
-4. Test your changes locally before submitting.
-
----
-
-## Community Lookup Table
-
-The file `config/app_configs_example.jsonc` is a community-maintained lookup table mapping
-apps to their config file locations. This is the single most impactful contribution you
-can make -- every app added means fewer fuzzy matches users need to confirm manually.
-
-### How to add an app
-
-1. Find the app's config files on your system (check `%APPDATA%`, `%LOCALAPPDATA%`,
-   `%PROGRAMDATA%`, or the app's install directory).
-2. Add an entry to `config/app_configs_example.jsonc` under the appropriate category section.
-3. Use the correct path type (`appdata`, `localappdata`, `programdata`, or `absolute`).
-4. Include a `notes` field explaining what is and isn't backed up.
-
-### Entry format
-
-```jsonc
-{
-  "name": "App Name",
-  "backup_paths": [
-    { "type": "appdata", "path": "Publisher\\AppName\\settings.json" }
-  ],
-  "notes": "What this backs up. Any warnings or prerequisites."
-}
+```powershell
+git clone <AnniWin11 repo>
+git clone <Anni repo>            # the shared package, next to AnniWin11
+cd AnniWin11
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -e ..\Anni -e ".[dev]"
 ```
 
-### Requirements for lookup table entries
+## Before you open a pull request
 
-- **Verified paths** -- you must have tested that the path exists and contains meaningful
-  config data on a real Windows 11 installation.
-- **Notes field required** -- explain what is backed up, what is not, and any caveats.
-- **DPAPI warning** -- if the app is a Chromium-based browser, include a DPAPI warning
-  in the notes (passwords and sessions cannot be restored across reinstalls).
-- **Reinstall-first note** -- if the app must be reinstalled before config restore works
-  (e.g. peripheral software with kernel drivers), say so in the notes.
-- **No credentials** -- never include paths to files containing passwords, tokens, API keys,
-  or private keys. If the app stores credentials alongside config, note which specific
-  files to back up and which to skip.
+All four must pass; CI runs the same checks.
 
----
+```powershell
+ruff format .
+ruff check .
+mypy
+pytest
+```
 
-## App List Contributions
+## Rules of the codebase
 
-To propose adding an app to `config/apps_example.jsonc`:
+- **Only `anniwin11/system/` touches Windows.** Everything else works on
+  plain data and is tested with fakes, without admin rights.
+- **Nothing changes the PC without a plan the user has seen**, and every
+  change is verified afterwards.
+- **No colours in code or stylesheets.** Use theme variables (`$primary`,
+  `$surface`, `$text-muted`, ...). Colours live in palettes in `anni`.
+- **Every source file starts with the license header.** Copy it from any
+  existing file; `tests/test_headers.py` checks it.
+- **Code shared by several Anni tools goes into `anni`**, not here.
+- Type hints everywhere; `mypy --strict` must pass.
 
-- The app must be **publicly available** (not internal/enterprise-only).
-- Include the **winget ID** (run `winget search "app name"` to find it).
-- Place it in the correct category: MainApps, AdditionalApps, or Tools.
-- If the app is not available via winget, specify the source type (`internet`, `local`, or `terminal`).
+## Commits
 
----
+Conventional prefixes: `feat:`, `fix:`, `docs:`, `test:`, `refactor:`,
+`chore:`. Update `CHANGELOG.md` under the unreleased version.
 
-## Security Requirements
+## License
 
-All contributions must follow the project's security model:
-
-- **No credentials** in any committed file -- no passwords, tokens, API keys, or session cookies.
-- **No private key paths** -- never include paths to `*.key`, `*.pem`, `*.pfx`, `id_rsa`, etc.
-- **No symlink targets** -- config paths must resolve to real directories, not symlinks.
-- **No System32/SysWOW64 paths** -- never suggest paths under the Windows directory.
-- **DPAPI awareness** -- browser entries must warn about non-restorable passwords/sessions.
-
-See [docs/VISION.md](docs/VISION.md) for the full security requirements.
-
----
-
-## Code Style
-
-- **No emojis** in code, comments, or documentation.
-- **British/neutral English** in all user-facing strings.
-- Use `$PSScriptRoot` for path resolution; never hardcode absolute paths.
-- Use the `AnniLog` module for all logging (never bare `Write-Host` for status messages).
-- Follow the existing formatting: 4-space indentation, `PascalCase` for functions, `camelCase` or `PascalCase` for variables as per PowerShell conventions.
-- Keep functions focused and files clean -- prefer multiple small files over one large file.
-
-## Config Files
-
-- **Example configs** (`*_example.jsonc`): committed to the repository, include comments explaining every field.
-- **Generated configs** (`*.json`): gitignored, no comments, created by `GenerateConfigs.ps1` or manually by the user.
-- Never commit user-specific config files.
-
-## Line Endings
-
-Line endings are enforced via `.gitattributes`:
-- `.ps1`, `.psm1`, `.psd1`, `.bat` -- CRLF (required for Windows script execution)
-- `.md`, `.json`, `.jsonc` -- LF
-
-Ensure your editor respects these settings.
-
-## Pull Requests
-
-1. Create a feature branch from `main`.
-2. Keep changes focused -- one feature or fix per PR.
-3. Update `CHANGELOG.md` with your changes under an `[Unreleased]` section.
-4. Test that all affected scripts still run correctly.
-5. Describe what you changed and why in the PR description.
-
-## Reporting Issues
-
-Open an issue on GitHub with:
-- Steps to reproduce
-- Expected vs actual behaviour
-- PowerShell version (`$PSVersionTable`)
-- Windows 11 build number
-
-## Licence
-
-By contributing, you agree that your contributions are licensed under the MIT licence.
+By contributing you agree that your contribution is licensed under the
+GNU General Public License v3.0 or later.

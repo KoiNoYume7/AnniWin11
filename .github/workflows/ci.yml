@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: AnniWin11
+
+      # The shared package is a sibling repository.
+      - uses: actions/checkout@v4
+        with:
+          repository: KoiNoYume7/Anni
+          path: Anni
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install
+        working-directory: AnniWin11
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ../Anni -e ".[dev]"
+
+      - name: Format
+        working-directory: AnniWin11
+        run: ruff format --check .
+
+      - name: Lint
+        working-directory: AnniWin11
+        run: ruff check .
+
+      - name: Types
+        working-directory: AnniWin11
+        run: mypy
+
+      - name: Tests
+        working-directory: AnniWin11
+        run: pytest

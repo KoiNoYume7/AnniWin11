@@ -1,28 +1,21 @@
-# Auto-generated config files (user-specific, not committed)
-config/*.json
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
 
-# Generated machine config + local verification marker (v0.9.0 layer)
-config/machine.psd1
-config/.verify-marker.json
+# Tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
-# Keep example configs committed
-!config/*_example.jsonc
-!config/*_example.psd1
+# Editors
+.vscode/
+.idea/
 
-# Local installers (large binaries, user-provided)
-config/installers/
-
-# Log files (auto-created at runtime)
-logs/
-
-# Dev task list and personal helpers (not committed)
-TODO.md
-PROMPT.md
-TESTING.md
-check_backup.ps1
-
-# Local working notes (plans, scratch)
+# Local notes and scratch files
 .local/
-
-# v2 orchestrator runtime state (resume tracking, not source)
-state.json
