@@ -22,17 +22,44 @@ Only named styles from ``anni.console`` are used (ok, warning, error,
 muted, ...), so the output follows the user's palette.
 """
 
+from dataclasses import dataclass
+
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from .models import Action, ActionResult, ApplyOutcome, Plan, Report, Status
+from .models import Action, ActionResult, ApplyOutcome, Plan, Report, Restart, Risk, Status
 from .profile import Profile
 
 OK_MARK = "[ok]✓[/ok]"
 MISSING_MARK = "[warning]✗[/warning]"
 EXTRA_MARK = "[muted]+[/muted]"
 FAIL_MARK = "[error]✗[/error]"
+SKIP_MARK = "[warning]○[/warning]"
+
+
+@dataclass(frozen=True)
+class AreaWords:
+    title: str
+    ok: str
+    missing: str
+
+
+AREAS = {
+    "apps": AreaWords("Apps", "installed", "missing"),
+    "settings": AreaWords("Settings", "applied", "not applied"),
+    "debloat": AreaWords("Debloat", "removed", "still installed"),
+}
+
+RESTART_HINTS = {
+    Restart.EXPLORER: "Restart Explorer (or sign out) to see some changes.",
+    Restart.SIGNOUT: "Sign out and back in for some changes to take effect.",
+    Restart.REBOOT: "Restart Windows for some changes to take effect.",
+}
+
+
+def _words(area: str) -> AreaWords:
+    return AREAS.get(area, AreaWords(area.title(), "ok", "missing"))
 
 
 def profile_header(console: Console, profile: Profile) -> None:
@@ -42,47 +69,65 @@ def profile_header(console: Console, profile: Profile) -> None:
     )
 
 
+def _areas(report: Report) -> list[str]:
+    seen = [item.area for item in report.items]
+    return [area for area in AREAS if area in seen] + sorted(set(seen) - set(AREAS))
+
+
 def status_report(console: Console, profile: Profile, report: Report, *, show_all: bool) -> None:
     profile_header(console, profile)
-
-    ok = report.with_status(Status.OK)
-    missing = report.missing
-    extra = report.with_status(Status.EXTRA)
-    wanted = len(ok) + len(missing)
-
-    parts = [f"{wanted} in profile", f"[ok]{len(ok)} installed[/ok]"]
-    if missing:
-        parts.append(f"[warning]{len(missing)} missing[/warning]")
-    if extra:
-        parts.append(f"[muted]{len(extra)} not in profile[/muted]")
-    console.print("[muted]Apps[/muted]     " + " · ".join(parts))
     console.print()
 
-    if missing:
-        console.print("[heading]Missing[/heading]")
-        console.print(_items_table([(MISSING_MARK, item.id, item.detail) for item in missing]))
-        console.print()
-
-    if show_all:
-        if ok:
-            console.print("[heading]Installed[/heading]")
-            console.print(_items_table([(OK_MARK, item.id, item.detail) for item in ok]))
-            console.print()
+    areas = _areas(report)
+    width = max((len(_words(area).title) for area in areas), default=0)
+    for area in areas:
+        words = _words(area)
+        items = [item for item in report.items if item.area == area]
+        ok = [item for item in items if item.status is Status.OK]
+        missing = [item for item in items if item.status is Status.MISSING]
+        extra = [item for item in items if item.status is Status.EXTRA]
+        parts = [f"{len(ok) + len(missing)} in profile", f"[ok]{len(ok)} {words.ok}[/ok]"]
+        if missing:
+            parts.append(f"[warning]{len(missing)} {words.missing}[/warning]")
         if extra:
-            console.print("[heading]Installed, not in the profile[/heading]")
-            console.print(_items_table([(EXTRA_MARK, item.id, item.detail) for item in extra]))
+            parts.append(f"[muted]{len(extra)} not in profile[/muted]")
+        console.print(f"[muted]{words.title:<{width}}[/muted]  " + " · ".join(parts))
+    if not areas:
+        console.print("[muted]The profile lists nothing yet.[/muted]")
+    console.print()
+
+    for area in areas:
+        words = _words(area)
+        items = [item for item in report.items if item.area == area]
+        missing = [item for item in items if item.status is Status.MISSING]
+        if missing:
+            console.print(f"[heading]{words.title}: {words.missing}[/heading]")
+            console.print(_items_table([(MISSING_MARK, i.id, i.detail) for i in missing]))
             console.print()
-    elif extra:
-        one = len(extra) == 1
+        if show_all:
+            ok = [item for item in items if item.status is Status.OK]
+            extra = [item for item in items if item.status is Status.EXTRA]
+            if ok:
+                console.print(f"[heading]{words.title}: {words.ok}[/heading]")
+                console.print(_items_table([(OK_MARK, i.id, i.detail) for i in ok]))
+                console.print()
+            if extra:
+                console.print(f"[heading]{words.title}: installed, not in the profile[/heading]")
+                console.print(_items_table([(EXTRA_MARK, i.id, i.detail) for i in extra]))
+                console.print()
+
+    extra_count = len(report.with_status(Status.EXTRA))
+    if extra_count and not show_all:
+        one = extra_count == 1
         console.print(
-            f"[muted]{len(extra)} installed {'app is' if one else 'apps are'} not in the "
+            f"[muted]{extra_count} installed {'app is' if one else 'apps are'} not in the "
             f"profile; 'AnniWin11 status --all' lists {'it' if one else 'them'}.[/muted]"
         )
 
     if report.in_sync:
         console.print("[ok]This PC matches the profile.[/ok]")
     else:
-        console.print("Run [primary]AnniWin11 apply[/primary] to install what is missing.")
+        console.print("Run [primary]AnniWin11 apply[/primary] to fix the differences.")
 
 
 def _items_table(rows: list[tuple[str, str, str]]) -> Table:
@@ -95,7 +140,18 @@ def _items_table(rows: list[tuple[str, str, str]]) -> Table:
     return table
 
 
-def plan_listing(console: Console, plan: Plan) -> None:
+def _flags(action: Action, elevated: bool) -> str:
+    flags = []
+    if action.needs_admin:
+        flags.append("[warning]admin[/warning]" if not elevated else "[muted]admin[/muted]")
+    if action.risk is not Risk.LOW:
+        flags.append(f"[warning]{action.risk.value} risk[/warning]")
+    if action.restart is not Restart.NONE:
+        flags.append(f"[muted]{action.restart.value}[/muted]")
+    return "  " + " · ".join(flags) if flags else ""
+
+
+def plan_listing(console: Console, plan: Plan, *, elevated: bool = True) -> None:
     if plan.empty:
         console.print("[ok]Nothing to do: this PC matches the profile.[/ok]")
         return
@@ -103,33 +159,71 @@ def plan_listing(console: Console, plan: Plan) -> None:
     console.print(f"[heading]{len(plan)} {noun}[/heading]")
     width = len(str(len(plan)))
     for number, action in enumerate(plan.actions, start=1):
-        console.print(f"  [muted]{number:>{width}}.[/muted] {escape(action.summary)}")
+        flags = _flags(action, elevated)
+        console.print(f"  [muted]{number:>{width}}.[/muted] {escape(action.summary)}{flags}")
+
+
+def plan_notes(console: Console, plan: Plan, skipped: tuple[Action, ...]) -> None:
+    """What the user should know before saying yes."""
+    if skipped:
+        count = len(skipped)
+        console.print(
+            f"[warning]{count} {'change needs' if count == 1 else 'changes need'} "
+            "administrator rights and will be skipped.[/warning] "
+            "[muted]Run AnniWin11 from an elevated terminal to include "
+            f"{'it' if count == 1 else 'them'}.[/muted]"
+        )
+    if plan.risky:
+        console.print("[muted]A system restore point is made first (medium-risk changes).[/muted]")
 
 
 def action_started(console: Console, index: int, total: int, action: Action) -> None:
     console.print(
-        f"[muted][{index + 1}/{total}][/muted] {escape(action.summary)} …",
+        f"[muted]{escape(f'[{index + 1}/{total}]')}[/muted] {escape(action.summary)} …",
         end="",
     )
 
 
 def action_finished(console: Console, result: ActionResult) -> None:
-    mark = OK_MARK if result.ok else FAIL_MARK
+    mark = SKIP_MARK if result.skipped else OK_MARK if result.ok else FAIL_MARK
     console.print(f" {mark} [muted]{escape(result.message)}[/muted]")
 
 
 def apply_summary(console: Console, outcome: ApplyOutcome) -> None:
     total = len(outcome.results)
-    done = total - len(outcome.failed)
+    skipped = [result for result in outcome.results if result.skipped]
+    failed = [result for result in outcome.failed if not result.skipped]
+    done = total - len(skipped) - len(failed)
     console.print()
-    if outcome.ok:
-        console.print(f"[ok]{done} of {total} done and verified.[/ok]")
-    else:
-        console.print(f"[warning]{done} of {total} done and verified.[/warning] Failed:")
-        for result in outcome.failed:
+    style = "ok" if not failed and not skipped else "warning"
+    console.print(f"[{style}]{done} of {total} done and verified.[/{style}]")
+    if failed:
+        console.print("[heading]Failed[/heading]")
+        for result in failed:
             console.print(
                 f"  {FAIL_MARK} {escape(result.action.id)}  [muted]{escape(result.message)}[/muted]"
             )
         console.print("[muted]Details are in the log. Run apply again to retry.[/muted]")
-    if outcome.reboot_required:
-        console.print("[warning]Restart Windows to finish some installs.[/warning]")
+    if skipped:
+        console.print(
+            f"[warning]{len(skipped)} skipped: they need administrator rights.[/warning] "
+            "[muted]Run apply again from an elevated terminal.[/muted]"
+        )
+    hint = RESTART_HINTS.get(outcome.restart)
+    if hint:
+        console.print(f"[warning]{hint}[/warning]")
+
+
+def catalog_table(console: Console, title: str, rows: list[tuple[str, str, str, str]]) -> None:
+    """rows: (id, title + description, risk, notes)."""
+    table = Table(
+        title=escape(title), title_style="heading", title_justify="left", box=None, pad_edge=False
+    )
+    table.add_column("Id", style="primary", no_wrap=True)
+    table.add_column("What it does")
+    table.add_column("Risk", no_wrap=True)
+    table.add_column("Notes", style="muted", no_wrap=True)
+    for entry_id, what, risk, notes in rows:
+        risk_style = "warning" if risk != Risk.LOW.value else "muted"
+        table.add_row(escape(entry_id), what, f"[{risk_style}]{risk}[/{risk_style}]", notes)
+    console.print(table)

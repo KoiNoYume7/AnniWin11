@@ -26,19 +26,49 @@ import dataclasses
 import logging
 from collections.abc import Callable, Sequence
 
-from .models import Action, ActionResult, ApplyOutcome, Plan, Report, Status
+from . import __version__
+from .models import Action, ActionKind, ActionResult, ApplyOutcome, Plan, Report, Status
 from .profile import Profile
 from .providers.base import Provider
+from .system.restore_point import RestorePointResult, RestorePoints
 
 log = logging.getLogger(__name__)
 
 #: Called before an action starts (result None) and after it finished.
 ProgressCallback = Callable[[int, Action, ActionResult | None], None]
 
+#: How to say that the fresh check contradicts an action that reported success.
+_DISAGREES = {
+    ActionKind.INSTALL: "but not found afterwards",
+    ActionKind.SET: "but the setting did not stick",
+    ActionKind.REMOVE: "but it is still installed afterwards",
+}
+
+NEEDS_ADMIN = "skipped: needs administrator rights (run AnniWin11 from an elevated terminal)"
+
 
 class Engine:
-    def __init__(self, providers: Sequence[Provider]) -> None:
+    def __init__(
+        self,
+        providers: Sequence[Provider],
+        *,
+        elevated: bool = True,
+        restore_points: RestorePoints | None = None,
+    ) -> None:
         self.providers = {provider.area: provider for provider in providers}
+        self.elevated = elevated
+        self.restore_points = restore_points
+
+    def skipped_for_admin(self, plan: Plan) -> tuple[Action, ...]:
+        """Actions apply will skip because this process is not elevated."""
+        return () if self.elevated else plan.needs_admin
+
+    def create_restore_point(self) -> RestorePointResult:
+        if self.restore_points is None:
+            return RestorePointResult(False, "restore points are not available")
+        result = self.restore_points.create(f"AnniWin11 {__version__}: before apply")
+        log.info("restore point: %s (%s)", result.ok, result.message)
+        return result
 
     def capture(self, name: str = "") -> Profile:
         profile = Profile(name=name)
@@ -74,6 +104,12 @@ class Engine:
         for index, action in enumerate(plan.actions):
             if progress:
                 progress(index, action, None)
+            if action.needs_admin and not self.elevated:
+                result = ActionResult(action, ok=False, message=NEEDS_ADMIN, skipped=True)
+                results.append(result)
+                if progress:
+                    progress(index, action, result)
+                continue
             try:
                 result = self.providers[action.area].apply(action)
             except Exception as error:  # one failing action must not stop the rest
@@ -96,7 +132,7 @@ class Engine:
             if result.reboot_required:
                 return result  # some installers only finish after the restart
             return dataclasses.replace(
-                result, ok=False, message=f"{result.message}, but not found afterwards"
+                result, ok=False, message=f"{result.message}, {_DISAGREES[result.action.kind]}"
             )
         if not result.ok and present:
             return dataclasses.replace(result, ok=True, message=f"present ({result.message})")

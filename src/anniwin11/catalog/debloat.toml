@@ -1,0 +1,173 @@
+# AnniWin11 - declarative Windows 11 setup, sync and backup
+# Copyright (C) 2026 KoiNoYume7
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Preinstalled apps AnniWin11 can remove. A profile lists them by package
+# name:
+#
+#     [debloat]
+#     remove = ["Microsoft.BingNews", "Clipchamp.Clipchamp"]
+#
+# Removal is for the current user (Remove-AppxPackage). Every app here can
+# be installed again from the Microsoft Store.
+#
+#   risk  low:    nobody's workflow depends on it
+#         medium: some people use it daily; a restore point is made first
+
+[[app]]
+package = "Microsoft.BingNews"
+title = "Microsoft News"
+description = "News feed app."
+risk = "low"
+
+[[app]]
+package = "Microsoft.BingWeather"
+title = "Weather"
+description = "Weather app."
+risk = "low"
+
+[[app]]
+package = "Microsoft.BingSearch"
+title = "Bing Search"
+description = "Bing search companion app."
+risk = "low"
+
+[[app]]
+package = "Microsoft.GetHelp"
+title = "Get Help"
+description = "Microsoft support app."
+risk = "low"
+
+[[app]]
+package = "Microsoft.Getstarted"
+title = "Tips"
+description = "Windows tips app."
+risk = "low"
+
+[[app]]
+package = "Microsoft.MicrosoftSolitaireCollection"
+title = "Solitaire Collection"
+description = "Card games with ads."
+risk = "low"
+
+[[app]]
+package = "Microsoft.MicrosoftOfficeHub"
+title = "Microsoft 365 (Office hub)"
+description = "Launcher that advertises Microsoft 365; installed Office apps are not affected."
+risk = "low"
+
+[[app]]
+package = "Microsoft.M365Companions"
+title = "Microsoft 365 Companions"
+description = "Taskbar companion apps for Microsoft 365."
+risk = "low"
+
+[[app]]
+package = "Microsoft.Todos"
+title = "Microsoft To Do"
+description = "Task list app."
+risk = "low"
+
+[[app]]
+package = "Microsoft.PowerAutomateDesktop"
+title = "Power Automate"
+description = "Desktop automation app."
+risk = "low"
+
+[[app]]
+package = "Microsoft.WindowsFeedbackHub"
+title = "Feedback Hub"
+description = "Sends feedback to Microsoft."
+risk = "low"
+
+[[app]]
+package = "Microsoft.WindowsMaps"
+title = "Maps"
+description = "Offline maps app."
+risk = "low"
+
+[[app]]
+package = "Microsoft.549981C3F5F10"
+title = "Cortana"
+description = "Retired voice assistant."
+risk = "low"
+
+[[app]]
+package = "Clipchamp.Clipchamp"
+title = "Clipchamp"
+description = "Video editor."
+risk = "low"
+
+[[app]]
+package = "Microsoft.Windows.DevHome"
+title = "Dev Home"
+description = "Developer dashboard, retired by Microsoft."
+risk = "low"
+
+[[app]]
+package = "Microsoft.WindowsSoundRecorder"
+title = "Sound Recorder"
+description = "Audio recording app."
+risk = "low"
+
+[[app]]
+package = "Microsoft.Copilot"
+title = "Copilot"
+description = "Copilot app."
+risk = "low"
+
+[[app]]
+package = "Microsoft.YourPhone"
+title = "Phone Link"
+description = "Connects an Android phone or iPhone to Windows."
+risk = "medium"
+
+[[app]]
+package = "Microsoft.OutlookForWindows"
+title = "Outlook (new)"
+description = "The new Outlook app; classic Outlook from Microsoft 365 is a separate program."
+risk = "medium"
+
+[[app]]
+package = "MSTeams"
+title = "Microsoft Teams"
+description = "Teams app (work and personal)."
+risk = "medium"
+
+[[app]]
+package = "Microsoft.GamingApp"
+title = "Xbox"
+description = "Xbox app: Game Pass and the PC game library."
+risk = "medium"
+
+[[app]]
+package = "Microsoft.XboxGamingOverlay"
+title = "Game Bar"
+description = "Win+G overlay for recording and performance stats."
+risk = "medium"
+
+[[app]]
+package = "Microsoft.ZuneMusic"
+title = "Media Player"
+description = "The default music and video player."
+risk = "medium"
+
+[[app]]
+package = "MicrosoftCorporationII.QuickAssist"
+title = "Quick Assist"
+description = "Remote help: lets someone else control this PC."
+risk = "medium"

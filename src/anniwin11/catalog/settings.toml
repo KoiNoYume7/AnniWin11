@@ -1,0 +1,287 @@
+# AnniWin11 - declarative Windows 11 setup, sync and backup
+# Copyright (C) 2026 KoiNoYume7
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Windows settings AnniWin11 can apply. A profile turns them on by id:
+#
+#     [settings]
+#     enable = ["explorer.show-file-extensions", "taskbar.align-left"]
+#
+# Each setting is one or more registry values. It counts as applied when
+# every value has exactly the listed data.
+#
+#   risk     low:    cosmetic or personal preference, undone by toggling back
+#            medium: changes system behaviour; a restore point is made first
+#   restart  none | explorer | signout | reboot: what makes it take effect
+#   default  the value Windows ships with; left out when Windows has none
+#
+# Keys under HKLM need administrator rights. Sources for every value are
+# Microsoft's documentation or the setting's own Settings-app toggle.
+
+# ── Explorer ──────────────────────────────────────────────────────────
+
+[[setting]]
+id = "explorer.show-file-extensions"
+title = "Show file name extensions"
+description = "Explorer shows extensions such as .exe and .pdf at the end of file names."
+risk = "low"
+restart = "explorer"
+  [[setting.value]]
+  key = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+  name = "HideFileExt"
+  type = "dword"
+  data = 0
+  default = 1
+
+[[setting]]
+id = "explorer.show-hidden-files"
+title = "Show hidden files and folders"
+description = "Explorer lists files and folders that have the hidden attribute."
+risk = "low"
+restart = "explorer"
+  [[setting.value]]
+  key = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+  name = "Hidden"
+  type = "dword"
+  data = 1
+  default = 2
+
+[[setting]]
+id = "explorer.open-to-this-pc"
+title = "Open Explorer to This PC"
+description = "New Explorer windows open on This PC (drives) instead of Home."
+risk = "low"
+restart = "none"
+  [[setting.value]]
+  key = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+  name = "LaunchTo"
+  type = "dword"
+  data = 1
+
+[[setting]]
+id = "explorer.compact-view"
+title = "Compact view"
+description = "Less spacing between items in Explorer, like Windows 10."
+risk = "low"
+restart = "explorer"
+  [[setting.value]]
+  key = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+  name = "UseCompactMode"
+  type = "dword"
+  data = 1
+
+[[setting]]
+id = "explorer.classic-context-menu"
+title = "Classic right-click menu"
+description = "Right-click shows the full menu at once, without 'Show more options'."
+risk = "low"
+restart = "explorer"
+  [[setting.value]]
+  key = 'HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32'
+  name = ""
+  type = "string"
+  data = ""
+
+# ── Taskbar and Start ─────────────────────────────────────────────────
+
+[[setting]]
+id = "taskbar.align-left"
+title = "Taskbar icons on the left"
+description = "Start button and taskbar icons sit on the left, like Windows 10."
+risk = "low"
+restart = "none"
+  [[setting.value]]
+  key = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+  name = "TaskbarAl"
+  type = "dword"
+  data = 0
+  default = 1
+
+[[setting]]
+id = "taskbar.hide-task-view"
+title = "Hide the Task view button"
+description = "Removes the Task view button from the taskbar (Win+Tab still works)."
+risk = "low"
+restart = "none"
+  [[setting.value]]
+  key = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+  name = "ShowTaskViewButton"
+  type = "dword"
+  data = 0
+  default = 1
+
+[[setting]]
+id = "taskbar.hide-search"
+title = "Hide search on the taskbar"
+description = "Removes the search box and icon from the taskbar (the Start menu still searches)."
+risk = "low"
+restart = "none"
+  [[setting.value]]
+  key = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Search'
+  name = "SearchboxTaskbarMode"
+  type = "dword"
+  data = 0
+
+[[setting]]
+id = "taskbar.search-icon-only"
+title = "Search icon only on the taskbar"
+description = "Shows search as a small icon instead of a wide box."
+risk = "low"
+restart = "none"
+  [[setting.value]]
+  key = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Search'
+  name = "SearchboxTaskbarMode"
+  type = "dword"
+  data = 1
+
+[[setting]]
+id = "taskbar.end-task"
+title = "End task in the taskbar menu"
+description = "Right-clicking a taskbar app offers End task, to close a frozen app."
+risk = "low"
+restart = "none"
+  [[setting.value]]
+  key = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings'
+  name = "TaskbarEndTask"
+  type = "dword"
+  data = 1
+
+[[setting]]
+id = "start.hide-recommendations"
+title = "No tips and app suggestions in Start"
+description = "Start stops recommending tips, shortcuts and new apps."
+risk = "low"
+restart = "explorer"
+  [[setting.value]]
+  key = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+  name = "Start_IrisRecommendations"
+  type = "dword"
+  data = 0
+
+# ── Look ──────────────────────────────────────────────────────────────
+
+[[setting]]
+id = "theme.dark-mode"
+title = "Dark mode"
+description = "Windows and apps use the dark theme."
+risk = "low"
+restart = "none"
+  [[setting.value]]
+  key = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+  name = "AppsUseLightTheme"
+  type = "dword"
+  data = 0
+  default = 1
+  [[setting.value]]
+  key = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+  name = "SystemUsesLightTheme"
+  type = "dword"
+  data = 0
+  default = 1
+
+# ── Input ─────────────────────────────────────────────────────────────
+
+[[setting]]
+id = "mouse.disable-acceleration"
+title = "Turn off mouse acceleration"
+description = "Turns off 'Enhance pointer precision': the pointer moves exactly as far as the mouse."
+risk = "low"
+restart = "signout"
+  [[setting.value]]
+  key = 'HKCU\Control Panel\Mouse'
+  name = "MouseSpeed"
+  type = "string"
+  data = "0"
+  default = "1"
+  [[setting.value]]
+  key = 'HKCU\Control Panel\Mouse'
+  name = "MouseThreshold1"
+  type = "string"
+  data = "0"
+  default = "6"
+  [[setting.value]]
+  key = 'HKCU\Control Panel\Mouse'
+  name = "MouseThreshold2"
+  type = "string"
+  data = "0"
+  default = "10"
+
+# ── Privacy ───────────────────────────────────────────────────────────
+
+[[setting]]
+id = "privacy.disable-advertising-id"
+title = "No advertising ID"
+description = "Apps cannot use your advertising ID for personalised ads."
+risk = "low"
+restart = "none"
+  [[setting.value]]
+  key = 'HKCU\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo'
+  name = "Enabled"
+  type = "dword"
+  data = 0
+  default = 1
+
+[[setting]]
+id = "privacy.disable-tailored-experiences"
+title = "No tailored experiences"
+description = "Microsoft does not use your diagnostic data for personalised tips and ads."
+risk = "low"
+restart = "none"
+  [[setting.value]]
+  key = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Privacy'
+  name = "TailoredExperiencesWithDiagnosticDataEnabled"
+  type = "dword"
+  data = 0
+
+[[setting]]
+id = "search.disable-web-results"
+title = "No web results in Start search"
+description = "Start menu search shows local results only, no Bing suggestions."
+risk = "low"
+restart = "signout"
+  [[setting.value]]
+  key = 'HKCU\Software\Policies\Microsoft\Windows\Explorer'
+  name = "DisableSearchBoxSuggestions"
+  type = "dword"
+  data = 1
+
+[[setting]]
+id = "privacy.minimal-telemetry"
+title = "Minimal diagnostic data"
+description = "Windows sends only the required diagnostic data (policy AllowTelemetry = 0)."
+risk = "medium"
+restart = "reboot"
+  [[setting.value]]
+  key = 'HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection'
+  name = "AllowTelemetry"
+  type = "dword"
+  data = 0
+
+# ── System ────────────────────────────────────────────────────────────
+
+[[setting]]
+id = "system.long-paths"
+title = "Allow long file paths"
+description = "Programs that support it can use paths longer than 260 characters."
+risk = "low"
+restart = "none"
+  [[setting.value]]
+  key = 'HKLM\SYSTEM\CurrentControlSet\Control\FileSystem'
+  name = "LongPathsEnabled"
+  type = "dword"
+  data = 1
+  default = 0

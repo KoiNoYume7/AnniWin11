@@ -24,8 +24,10 @@ import pytest
 from anniwin11.profile import (
     AppSpec,
     AppsSection,
+    DebloatSection,
     Profile,
     ProfileError,
+    SettingsSection,
     load_profile,
     parse_profile,
     render_profile,
@@ -76,7 +78,18 @@ def test_toml_syntax_error_names_file(tmp_path: Path) -> None:
     ("data", "message"),
     [
         ({"aps": {}}, r"unknown section \[aps\]"),
-        ({"settings": {}}, r"planned for 0\.3\.0"),
+        ({"backup": {}}, r"planned for 0\.5\.0"),
+        ({"setings": {}}, "did you mean 'settings'"),
+        ({"settings": {"enable": ["explorer.show-file-extension"]}}, "did you mean"),
+        ({"settings": {"enable": ["no.such-thing"]}}, "unknown entry 'no.such-thing'"),
+        ({"settings": {"enabled": []}}, "unknown key 'enabled'"),
+        (
+            {"settings": {"enable": ["taskbar.hide-search", "taskbar.search-icon-only"]}},
+            "change the same value",
+        ),
+        ({"settings": {"enable": ["theme.dark-mode", "theme.dark-mode"]}}, "listed twice"),
+        ({"debloat": {"remove": ["Microsoft.BingNewz"]}}, "did you mean 'Microsoft.BingNews'"),
+        ({"debloat": {"remove": "Microsoft.BingNews"}}, "list of text"),
         ({"apps": {"instal": []}}, "unknown key 'instal'"),
         ({"apps": {"install": "Git.Git"}}, "must be a list"),
         ({"apps": {"install": [5]}}, "entry 1 must be an id"),
@@ -106,3 +119,35 @@ def test_render_round_trips(tmp_path: Path) -> None:
     loaded = load_profile(write(tmp_path, text))
     assert loaded.name == profile.name
     assert loaded.apps == profile.apps
+
+
+def test_settings_and_debloat_sections() -> None:
+    profile = parse_profile(
+        {
+            "settings": {"enable": ["theme.dark-mode", "taskbar.align-left"]},
+            "debloat": {"remove": ["microsoft.bingnews"]},
+        }
+    )
+    assert profile.settings.enable == ("theme.dark-mode", "taskbar.align-left")
+    assert profile.debloat.remove == ("Microsoft.BingNews",)  # catalog spelling
+
+
+def test_render_round_trips_all_sections(tmp_path: Path) -> None:
+    profile = Profile(
+        name="Desk",
+        apps=AppsSection(install=(AppSpec("Git.Git"),)),
+        settings=SettingsSection(enable=("theme.dark-mode",)),
+        debloat=DebloatSection(remove=("Microsoft.BingNews", "Clipchamp.Clipchamp")),
+    )
+    text = render_profile(profile)
+    assert "# Dark mode" in text
+    assert "# Microsoft News" in text
+    loaded = load_profile(write(tmp_path, text))
+    assert loaded.settings == profile.settings
+    assert loaded.debloat == profile.debloat
+
+
+def test_render_empty_sections(tmp_path: Path) -> None:
+    text = render_profile(Profile())
+    assert "enable = []" in text and "remove = []" in text
+    assert load_profile(write(tmp_path, text)) == Profile(source=str(tmp_path / "profile.toml"))

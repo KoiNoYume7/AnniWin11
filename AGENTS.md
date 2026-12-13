@@ -8,8 +8,8 @@ A Python tool that describes how a Windows 11 PC should look (a TOML
 profile) and closes the gap: capture, status, apply, backup / restore.
 Rewritten from scratch in December 2026; the old PowerShell suite is gone
 from the tree and lives only in git history. Design: `docs/ARCHITECTURE.md`.
-Milestones: `ROADMAP.md`. Current version: 0.2.0 (apps: capture, status,
-plan, apply via winget). Profile format: `docs/profile.md`.
+Milestones: `ROADMAP.md`. Current version: 0.3.0 (apps via winget, Windows
+settings via the registry, debloat via AppX). Profile format: `docs/profile.md`.
 
 ## Layout
 
@@ -20,12 +20,15 @@ src/anniwin11/
     models.py         Status, ItemState, Report, Action, Plan, results
     profile.py        load / validate / render TOML profiles
     engine.py         inspect -> plan -> apply -> verify across providers
-    providers/        base.py (contract), apps.py
-    catalog/          shipped data, e.g. apps.toml (capture ignore list)
-    system/           the ONLY code that touches Windows (winget.py, windows.py)
+    providers/        base.py (contract), apps.py, settings.py, debloat.py
+    catalog/          shipped data: apps.toml (capture ignore list),
+                      settings.toml (tweaks), debloat.toml (removable apps)
+    system/           the ONLY code that touches Windows: winget, registry,
+                      appx + restore_point (via powershell.py), windows
     tui/              Textual app, views, anniwin11.tcss
 tests/                pytest; conftest isolates %APPDATA% / %LOCALAPPDATA%;
-                      fakes.py has FakeWinget, used instead of the real one
+                      fakes.py has FakeWinget, FakeRegistry, FakeAppx,
+                      FakeRestorePoints, used instead of the real ones
 ```
 
 Shared code lives in the sibling repo `..\Anni` (package `anni`):
@@ -68,8 +71,14 @@ from the action's own result alone.
 
 ## Gotchas
 
+- Catalog entries are data checked by `tests/test_catalog.py`: titles
+  capitalised, descriptions end with a full stop, two settings may share
+  a registry value only if listed as a known conflict.
+- Admin-only actions (HKLM settings) are skipped, not failed, in a
+  non-elevated process; the engine marks them `skipped`.
+
 - Never run `AnniWin11 apply` against the real machine to test: it
-  installs software. Use the fakes; `capture`, `status` and `plan` are
+  installs software, writes the registry and removes apps. Use the fakes; `capture`, `status` and `plan` are
   read-only and safe.
 - Rich treats `[...]` as markup: escape user text with `rich.markup.escape`
   and write a literal bracket as `\[` in the markup (`"\\["` in Python

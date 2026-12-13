@@ -81,11 +81,17 @@ src/anniwin11/
         plan()    -> actions for the missing items
         apply()   -> one action; the engine verifies it by inspecting again
         apps.py            winget / msstore
-    catalog/           shipped data: apps.toml now; settings, debloat (0.3)
+        settings.py        registry values from catalog/settings.toml
+        debloat.py         AppX packages from catalog/debloat.toml
+    catalog/           shipped data: apps.toml, settings.toml, debloat.toml
     backup/            manifest, copy, SHA-256 verify, restore    (0.5)
     system/            the only code that touches Windows
         winget.py          `winget export` JSON + silent installs
-        windows.py         version detection
+        registry.py        winreg, 64-bit view
+        powershell.py      Windows PowerShell 5.1 runner
+        appx.py            Get-AppxPackage / Remove-AppxPackage
+        restore_point.py   Checkpoint-Computer
+        windows.py         version detection, elevation check
     tui/               Textual app, views, stylesheet
 tests/                 pytest; fakes for every system interface
 ```

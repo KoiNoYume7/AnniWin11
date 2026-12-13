@@ -48,3 +48,15 @@ def detect() -> WindowsInfo | None:
         return None
     version = sys.getwindowsversion()
     return WindowsInfo(build=version.build, edition=platform.win32_edition() or "")
+
+
+def is_admin() -> bool:
+    """True when this process runs elevated (as administrator)."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except OSError:  # pragma: no cover - shell32 always exists on Windows
+        return False

@@ -28,11 +28,21 @@ install = [
   { id = "9WZDNCRFJ3PT", source = "msstore" },
 ]
 ignore = ["Microsoft.Teams*"]   # never report these as extra
+
+[settings]
+enable = ["explorer.show-file-extensions", "theme.dark-mode"]
+
+[debloat]
+remove = ["Microsoft.BingNews"]
 ```
+
+Settings and debloat entries must exist in the shipped catalogs
+(``AnniWin11 catalog`` lists them).
 
 Errors name the file and the exact key, so a typo is quick to find.
 """
 
+import difflib
 import tomllib
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -42,13 +52,15 @@ from pathlib import Path
 from anni.paths import app_paths
 
 from . import APP_NAME, __version__
+from .catalog import DebloatDef, SettingDef, conflicts, debloat_catalog, settings_catalog
 
 #: Package sources AnniWin11 can install from.
 SOURCES = ("winget", "msstore")
 DEFAULT_SOURCE = "winget"
 
 #: Sections a later release will understand, and which release that is.
-FUTURE_SECTIONS = {"settings": "0.3.0", "debloat": "0.3.0", "backup": "0.5.0"}
+FUTURE_SECTIONS = {"backup": "0.5.0"}
+SECTIONS = ("profile", "apps", "settings", "debloat")
 
 PROFILE_FILE = "profile.toml"
 
@@ -79,9 +91,23 @@ class AppsSection:
 
 
 @dataclass(frozen=True)
+class SettingsSection:
+    enable: tuple[str, ...] = ()
+    """Catalog ids of the settings to apply."""
+
+
+@dataclass(frozen=True)
+class DebloatSection:
+    remove: tuple[str, ...] = ()
+    """Catalog package names of the apps to keep removed."""
+
+
+@dataclass(frozen=True)
 class Profile:
     name: str = ""
     apps: AppsSection = field(default_factory=AppsSection)
+    settings: SettingsSection = field(default_factory=SettingsSection)
+    debloat: DebloatSection = field(default_factory=DebloatSection)
     source: str = ""
     """Where the profile was loaded from, for messages."""
 
@@ -116,14 +142,15 @@ def parse_profile(data: Mapping[str, object], source: str = "") -> Profile:
         return ProfileError(f"{where}{message}")
 
     for section in data:
-        if section in ("profile", "apps"):
+        if section in SECTIONS:
             continue
         if section in FUTURE_SECTIONS:
             raise fail(
                 f"[{section}] is not supported yet (planned for {FUTURE_SECTIONS[section]}); "
                 "remove it for now"
             )
-        raise fail(f"unknown section [{section}]; valid sections: [profile], [apps]")
+        valid = ", ".join(f"[{name}]" for name in SECTIONS)
+        raise fail(f"unknown section [{section}]{_suggest(section, SECTIONS)}; valid: {valid}")
 
     meta = _table(data, "profile", fail)
     _only_keys(meta, "profile", ("name",), fail)
@@ -136,7 +163,53 @@ def parse_profile(data: Mapping[str, object], source: str = "") -> Profile:
     install = _parse_install(apps.get("install", []), fail)
     ignore = _string_list(apps.get("ignore", []), "[apps] ignore", fail)
 
-    return Profile(name=name, apps=AppsSection(install=install, ignore=ignore), source=source)
+    settings = _table(data, "settings", fail)
+    _only_keys(settings, "settings", ("enable",), fail)
+    enable = _catalog_ids(
+        settings.get("enable", []), "[settings] enable", list(settings_catalog()), fail
+    )
+    clashes = conflicts(enable)
+    if clashes:
+        first, second = clashes[0]
+        raise fail(f"[settings] {first} and {second} change the same value; keep one of them")
+
+    debloat = _table(data, "debloat", fail)
+    _only_keys(debloat, "debloat", ("remove",), fail)
+    remove = _catalog_ids(
+        debloat.get("remove", []), "[debloat] remove", list(debloat_catalog()), fail
+    )
+
+    return Profile(
+        name=name,
+        apps=AppsSection(install=install, ignore=ignore),
+        settings=SettingsSection(enable=enable),
+        debloat=DebloatSection(remove=remove),
+        source=source,
+    )
+
+
+def _suggest(word: str, options: Iterable[str]) -> str:
+    by_folded = {option.casefold(): option for option in options}
+    close = difflib.get_close_matches(word.casefold(), list(by_folded), n=1, cutoff=0.6)
+    return f" (did you mean '{by_folded[close[0]]}'?)" if close else ""
+
+
+def _catalog_ids(value: object, where: str, known: list[str], fail: _Fail) -> tuple[str, ...]:
+    """Validate ids against a catalog; returns them in the catalog's spelling."""
+    entries = _string_list(value, where, fail)
+    canonical = {item.casefold(): item for item in known}
+    result: list[str] = []
+    for entry in entries:
+        match = canonical.get(entry.casefold())
+        if match is None:
+            raise fail(
+                f"{where}: unknown entry '{entry}'{_suggest(entry, known)}. "
+                "'AnniWin11 catalog' lists every entry"
+            )
+        if match in result:
+            raise fail(f"{where}: '{entry}' is listed twice")
+        result.append(match)
+    return tuple(result)
 
 
 def _table(data: Mapping[str, object], name: str, fail: _Fail) -> Mapping[str, object]:
@@ -224,8 +297,33 @@ def render_profile(profile: Profile, *, today: date | None = None) -> str:
         "# Installed apps matching these patterns are never reported as extra.",
         "ignore = [" + ", ".join(_toml_string(p) for p in profile.apps.ignore) + "]",
         "",
+        "[settings]",
+        "# Windows settings to apply. 'AnniWin11 catalog settings' lists them all.",
+        *_id_list("enable", profile.settings.enable, _titles(settings_catalog())),
+        "",
+        "[debloat]",
+        "# Preinstalled apps to keep removed. 'AnniWin11 catalog debloat' lists them all.",
+        *_id_list("remove", profile.debloat.remove, _titles(debloat_catalog())),
+        "",
     ]
     return "\n".join(lines)
+
+
+def _titles(catalog: Mapping[str, SettingDef] | Mapping[str, DebloatDef]) -> dict[str, str]:
+    return {entry_id: entry.title for entry_id, entry in catalog.items()}
+
+
+def _id_list(key: str, ids: tuple[str, ...], titles: Mapping[str, str]) -> list[str]:
+    """A TOML list with one entry per line and the entry's title as comment."""
+    if not ids:
+        return [f"{key} = []"]
+    width = max(len(_toml_string(item)) for item in ids) + 1
+    lines = [f"{key} = ["]
+    for item in ids:
+        entry = f"{_toml_string(item)},"
+        lines.append(f"  {entry:<{width}}  # {titles.get(item, '')}".rstrip())
+    lines.append("]")
+    return lines
 
 
 def _toml_string(value: str) -> str:

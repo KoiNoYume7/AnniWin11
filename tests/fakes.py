@@ -20,6 +20,9 @@
 
 from dataclasses import dataclass, field
 
+from anniwin11.system.appx import AppxPackage, RemoveResult
+from anniwin11.system.registry import RegistryData, RegistryError, RegValue
+from anniwin11.system.restore_point import RestorePointResult
 from anniwin11.system.winget import InstalledPackage, InstallResult
 
 
@@ -50,3 +53,54 @@ class FakeWinget:
         if result.succeeded and package_id not in self.lies:
             self.packages.append(InstalledPackage(package_id, source, "1.0"))
         return result
+
+
+@dataclass
+class FakeRegistry:
+    """An in-memory registry; keys and names are case-insensitive."""
+
+    values: dict[tuple[str, str], RegValue] = field(default_factory=dict)
+    denied_hives: set[str] = field(default_factory=set)
+    writes: list[tuple[str, str, RegistryData]] = field(default_factory=list)
+
+    def set(self, key: str, name: str, value_type: str, data: RegistryData) -> None:
+        self.values[(key.casefold(), name.casefold())] = RegValue(value_type, data)
+
+    def read(self, key: str, name: str) -> RegValue | None:
+        return self.values.get((key.casefold(), name.casefold()))
+
+    def write(self, key: str, name: str, value_type: str, data: RegistryData) -> None:
+        if key.split("\\", 1)[0] in self.denied_hives:
+            raise RegistryError(f"access denied to {key} (needs administrator rights)")
+        self.writes.append((key, name, data))
+        self.set(key, name, value_type, data)
+
+
+@dataclass
+class FakeAppx:
+    names: set[str] = field(default_factory=set)
+    failing: set[str] = field(default_factory=set)
+    removed: list[str] = field(default_factory=list)
+    queries: int = 0
+
+    def installed(self) -> list[AppxPackage]:
+        self.queries += 1
+        return [AppxPackage(name) for name in sorted(self.names)]
+
+    def remove(self, name: str) -> RemoveResult:
+        if name in self.failing:
+            return RemoveResult(False, "Deployment failed with HRESULT: 0x80073CFA")
+        self.removed.append(name)
+        self.names.discard(name)
+        return RemoveResult(True, "removed")
+
+
+@dataclass
+class FakeRestorePoints:
+    ok: bool = True
+    message: str = "restore point created"
+    created: list[str] = field(default_factory=list)
+
+    def create(self, description: str) -> RestorePointResult:
+        self.created.append(description)
+        return RestorePointResult(self.ok, self.message)

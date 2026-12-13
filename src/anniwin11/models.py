@@ -70,8 +70,30 @@ class Report:
         return None
 
 
+class Risk(StrEnum):
+    """How careful to be with a change. Anything above LOW gets a restore point."""
+
+    LOW = "low"
+    MEDIUM = "medium"
+
+
+class Restart(StrEnum):
+    """What makes a change take effect, from least to most disruptive."""
+
+    NONE = "none"
+    EXPLORER = "explorer"
+    SIGNOUT = "signout"
+    REBOOT = "reboot"
+
+    @property
+    def rank(self) -> int:
+        return list(Restart).index(self)
+
+
 class ActionKind(StrEnum):
     INSTALL = "install"
+    SET = "set"
+    REMOVE = "remove"
 
 
 @dataclass(frozen=True)
@@ -83,6 +105,9 @@ class Action:
     kind: ActionKind
     summary: str
     params: Mapping[str, str] = field(default_factory=dict)
+    risk: Risk = Risk.LOW
+    needs_admin: bool = False
+    restart: Restart = Restart.NONE
 
 
 @dataclass(frozen=True)
@@ -92,6 +117,15 @@ class Plan:
     @property
     def empty(self) -> bool:
         return not self.actions
+
+    @property
+    def needs_admin(self) -> tuple[Action, ...]:
+        return tuple(action for action in self.actions if action.needs_admin)
+
+    @property
+    def risky(self) -> bool:
+        """True when a restore point should be made before applying."""
+        return any(action.risk is not Risk.LOW for action in self.actions)
 
     def __len__(self) -> int:
         return len(self.actions)
@@ -105,6 +139,8 @@ class ActionResult:
     ok: bool
     message: str
     reboot_required: bool = False
+    skipped: bool = False
+    """Not attempted, e.g. because it needs administrator rights."""
 
 
 @dataclass(frozen=True)
@@ -120,6 +156,14 @@ class ApplyOutcome:
     @property
     def reboot_required(self) -> bool:
         return any(result.reboot_required for result in self.results)
+
+    @property
+    def restart(self) -> Restart:
+        """The most disruptive restart any successful change needs."""
+        needed = [result.action.restart for result in self.results if result.ok]
+        if self.reboot_required:
+            needed.append(Restart.REBOOT)
+        return max(needed, key=lambda restart: restart.rank, default=Restart.NONE)
 
     @property
     def ok(self) -> bool:

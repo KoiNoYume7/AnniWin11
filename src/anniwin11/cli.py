@@ -33,13 +33,22 @@ from pathlib import Path
 from anni.console import palette_console
 from anni.log import setup_logging
 from rich.console import Console
+from rich.markup import escape
 from rich.text import Text
 
 from . import APP_NAME, __version__, output
+from .catalog import debloat_catalog, settings_catalog
 from .engine import Engine
-from .models import Action, ActionResult
+from .models import Action, ActionResult, Plan
 from .profile import Profile, ProfileError, default_profile_path, load_profile, render_profile
 from .providers.apps import AppsProvider
+from .providers.debloat import DebloatProvider
+from .providers.settings import SettingsProvider
+from .system.appx import AppxError, WindowsAppx
+from .system.powershell import PowerShellError
+from .system.registry import RegistryError, WindowsRegistry
+from .system.restore_point import WindowsRestorePoints
+from .system.windows import is_admin
 from .system.winget import Winget, WingetError
 
 log = logging.getLogger(__name__)
@@ -104,6 +113,16 @@ def build_parser() -> argparse.ArgumentParser:
         "apply", parents=[profile_option], help="bring this PC in line with the profile"
     )
     apply.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
+    apply.add_argument(
+        "--no-restore-point",
+        action="store_true",
+        help="do not make a restore point before medium-risk changes",
+    )
+
+    catalog = commands.add_parser(
+        "catalog", help="list the settings and removable apps a profile can use"
+    )
+    catalog.add_argument("area", nargs="?", choices=("settings", "debloat"), help="only one area")
 
     for name, (text, release) in PLANNED.items():
         commands.add_parser(name, help=f"{text} (coming in {release})")
@@ -114,7 +133,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def build_engine() -> Engine:
-    return Engine([AppsProvider(Winget())])
+    return Engine(
+        [
+            AppsProvider(Winget()),
+            SettingsProvider(WindowsRegistry()),
+            DebloatProvider(WindowsAppx()),
+        ],
+        elevated=is_admin(),
+        restore_points=WindowsRestorePoints(),
+    )
 
 
 def make_console(*, stderr: bool = False) -> Console:
@@ -142,15 +169,16 @@ def cmd_capture(args: argparse.Namespace, console: Console) -> int:
             f"{target} already exists. Use --force to replace it or -o to write elsewhere."
         )
     engine = build_engine()
-    with console.status("Reading installed apps from winget …"):
+    with console.status("Reading apps, settings and preinstalled apps …"):
         profile = engine.capture(name=args.name or platform.node())
 
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(render_profile(profile), encoding="utf-8")
     console.print(f"[ok]Wrote[/ok] {target}")
     console.print(
-        f"[muted]{len(profile.apps.install)} apps. Runtimes and system components "
-        "are left out. Review the file, then run 'AnniWin11 status'.[/muted]"
+        f"[muted]{len(profile.apps.install)} apps, {len(profile.settings.enable)} settings, "
+        f"{len(profile.debloat.remove)} preinstalled apps kept removed. Runtimes and system "
+        "components are left out. Review the file, then run 'AnniWin11 status'.[/muted]"
     )
     return EXIT_OK
 
@@ -171,8 +199,38 @@ def cmd_plan(args: argparse.Namespace, console: Console) -> int:
         plan = engine.plan(profile, engine.inspect(profile))
     output.profile_header(console, profile)
     console.print()
-    output.plan_listing(console, plan)
+    output.plan_listing(console, plan, elevated=engine.elevated)
+    if not plan.empty:
+        console.print()
+        output.plan_notes(console, plan, engine.skipped_for_admin(plan))
     return EXIT_OK
+
+
+def _ask(console: Console, question: str) -> bool:
+    """A yes/no question; closed input counts as no."""
+    try:
+        answer = console.input(f"{escape(question)} \\[y/N] ").strip().casefold()
+    except EOFError:
+        console.print()
+        return False
+    return answer in ("y", "yes")
+
+
+def _restore_point(args: argparse.Namespace, console: Console, engine: Engine, plan: Plan) -> bool:
+    """Make a restore point when the plan needs one. False means: stop."""
+    if not plan.risky or args.no_restore_point:
+        return True
+    with console.status("Creating a system restore point …"):
+        result = engine.create_restore_point()
+    if result.ok:
+        console.print(f"[ok]✓[/ok] [muted]{escape(result.message)}[/muted]")
+        return True
+    console.print(f"[warning]Could not create a restore point:[/warning] {escape(result.message)}")
+    if args.yes:
+        raise CommandError(
+            "stopped before changing anything. Add --no-restore-point to apply without one."
+        )
+    return _ask(console, "Continue without a restore point?")
 
 
 def cmd_apply(args: argparse.Namespace, console: Console) -> int:
@@ -182,22 +240,22 @@ def cmd_apply(args: argparse.Namespace, console: Console) -> int:
         plan = engine.plan(profile, engine.inspect(profile))
     output.profile_header(console, profile)
     console.print()
-    output.plan_listing(console, plan)
+    output.plan_listing(console, plan, elevated=engine.elevated)
     if plan.empty:
         return EXIT_OK
 
     console.print()
+    output.plan_notes(console, plan, engine.skipped_for_admin(plan))
     if not args.yes:
         if not sys.stdin.isatty():
             raise CommandError("not asking without a terminal; add --yes to apply anyway")
-        try:
-            answer = console.input(f"Apply {len(plan)} change(s)? \\[y/N] ").strip().casefold()
-        except EOFError:
-            answer = ""
-            console.print()
-        if answer not in ("y", "yes"):
+        if not _ask(console, f"Apply {len(plan)} change(s)?"):
             console.print("[muted]Nothing changed.[/muted]")
             return EXIT_OK
+
+    if not _restore_point(args, console, engine, plan):
+        console.print("[muted]Nothing changed.[/muted]")
+        return EXIT_OK
 
     def progress(index: int, action: Action, result: ActionResult | None) -> None:
         if result is None:
@@ -210,7 +268,37 @@ def cmd_apply(args: argparse.Namespace, console: Console) -> int:
     return EXIT_OK if outcome.ok else EXIT_DIFFERENCES
 
 
+def cmd_catalog(args: argparse.Namespace, console: Console) -> int:
+    def what(title: str, description: str) -> str:
+        return f"{escape(title)}\n[muted]{escape(description)}[/muted]"
+
+    if args.area in (None, "settings"):
+        rows = []
+        for setting in settings_catalog().values():
+            notes = ["admin"] if setting.needs_admin else []
+            if setting.restart.value != "none":
+                notes.append(setting.restart.value)
+            rows.append(
+                (
+                    setting.id,
+                    what(setting.title, setting.description),
+                    setting.risk.value,
+                    " · ".join(notes),
+                )
+            )
+        output.catalog_table(console, "Settings  [settings] enable = [...]", rows)
+        console.print()
+    if args.area in (None, "debloat"):
+        rows = [
+            (app.package, what(app.title, app.description), app.risk.value, "")
+            for app in debloat_catalog().values()
+        ]
+        output.catalog_table(console, "Removable apps  [debloat] remove = [...]", rows)
+    return EXIT_OK
+
+
 COMMANDS = {
+    "catalog": cmd_catalog,
     "capture": cmd_capture,
     "status": cmd_status,
     "plan": cmd_plan,
@@ -237,7 +325,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     console = make_console()
     try:
         return COMMANDS[args.command](args, console)
-    except (CommandError, ProfileError, WingetError) as error:
+    except (
+        CommandError,
+        ProfileError,
+        WingetError,
+        AppxError,
+        RegistryError,
+        PowerShellError,
+    ) as error:
         log.error("%s", error)
         make_console(stderr=True).print(
             Text.assemble(("Error: ", "error"), str(error)), soft_wrap=True

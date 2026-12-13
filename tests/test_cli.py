@@ -25,9 +25,11 @@ from anniwin11 import __version__, cli
 from anniwin11.engine import Engine
 from anniwin11.profile import default_profile_path, load_profile
 from anniwin11.providers.apps import AppsProvider
+from anniwin11.providers.debloat import DebloatProvider
+from anniwin11.providers.settings import SettingsProvider
 from anniwin11.system.winget import NO_PACKAGE_FOUND, WingetError
 
-from .fakes import FakeWinget
+from .fakes import FakeAppx, FakeRegistry, FakeRestorePoints, FakeWinget
 
 
 @pytest.fixture
@@ -241,3 +243,135 @@ def test_apply_treats_closed_input_as_no(
     out = capsys.readouterr().out
     assert "[y/N]" in out
     assert "Nothing changed" in out
+
+
+# ── 0.3: settings, debloat, restore points ─────────────────────────────
+
+
+@pytest.fixture
+def full(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    """All three areas, not elevated, with a working restore point."""
+    parts: dict[str, object] = {
+        "registry": FakeRegistry(),
+        "appx": FakeAppx(names={"Microsoft.YourPhone", "Microsoft.BingNews"}),
+        "points": FakeRestorePoints(),
+        "elevated": False,
+    }
+
+    def build() -> Engine:
+        return Engine(
+            [
+                AppsProvider(FakeWinget.with_ids("Git.Git")),
+                SettingsProvider(parts["registry"]),  # type: ignore[arg-type]
+                DebloatProvider(parts["appx"]),  # type: ignore[arg-type]
+            ],
+            elevated=bool(parts["elevated"]),
+            restore_points=parts["points"],  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(cli, "build_engine", build)
+    return parts
+
+
+def write_full_profile(tmp_path: Path, settings: list[str], debloat: list[str]) -> Path:
+    path = tmp_path / "full.toml"
+    path.write_text(
+        "[settings]\nenable = [" + ", ".join(f'"{s}"' for s in settings) + "]\n"
+        "[debloat]\nremove = [" + ", ".join(f'"{d}"' for d in debloat) + "]\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_catalog_lists_both_areas(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["catalog"]) == 0
+    out = capsys.readouterr().out
+    assert "explorer.show-file-extensions" in out
+    assert "Microsoft.BingNews" in out
+    assert "[debloat] remove" in out
+    assert cli.main(["catalog", "debloat"]) == 0
+    assert "explorer.show-file-extensions" not in capsys.readouterr().out
+
+
+def test_status_shows_every_area(
+    full: dict[str, object], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_full_profile(tmp_path, ["theme.dark-mode"], ["Microsoft.BingNews"])
+    assert cli.main(["status", "-p", str(path)]) == cli.EXIT_DIFFERENCES
+    out = capsys.readouterr().out
+    assert "1 not applied" in out
+    assert "1 still installed" in out
+    assert "Dark mode" in out
+
+
+def test_plan_warns_about_admin_and_restore_point(
+    full: dict[str, object], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_full_profile(tmp_path, ["system.long-paths"], ["Microsoft.YourPhone"])
+    assert cli.main(["plan", "-p", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "admin" in out
+    assert "medium risk" in out
+    assert "will be skipped" in out
+    assert "restore point" in out
+
+
+def test_apply_makes_restore_point_then_changes(
+    full: dict[str, object], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_full_profile(tmp_path, ["theme.dark-mode"], ["Microsoft.YourPhone"])
+    assert cli.main(["apply", "-p", str(path), "-y"]) == 0
+    points = full["points"]
+    assert isinstance(points, FakeRestorePoints) and len(points.created) == 1
+    appx = full["appx"]
+    assert isinstance(appx, FakeAppx) and appx.removed == ["Microsoft.YourPhone"]
+    assert "2 of 2 done and verified" in capsys.readouterr().out
+
+
+def test_no_restore_point_for_low_risk(full: dict[str, object], tmp_path: Path) -> None:
+    path = write_full_profile(tmp_path, ["theme.dark-mode"], ["Microsoft.BingNews"])
+    assert cli.main(["apply", "-p", str(path), "-y"]) == 0
+    points = full["points"]
+    assert isinstance(points, FakeRestorePoints) and points.created == []
+
+
+def test_failed_restore_point_stops_yes_runs(
+    full: dict[str, object], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    full["points"] = FakeRestorePoints(ok=False, message="needs administrator rights")
+    path = write_full_profile(tmp_path, [], ["Microsoft.YourPhone"])
+    assert cli.main(["apply", "-p", str(path), "-y"]) == cli.EXIT_ERROR
+    appx = full["appx"]
+    assert isinstance(appx, FakeAppx) and appx.removed == []
+    assert "--no-restore-point" in capsys.readouterr().err
+    assert cli.main(["apply", "-p", str(path), "-y", "--no-restore-point"]) == 0
+    assert appx.removed == ["Microsoft.YourPhone"]
+
+
+@pytest.mark.parametrize(("answer", "removed"), [("y\ny\n", True), ("y\n\n", False)])
+def test_failed_restore_point_asks_interactively(
+    answer: str,
+    removed: bool,
+    full: dict[str, object],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    full["points"] = FakeRestorePoints(ok=False, message="System Protection is off")
+    stdin = io.StringIO(answer)
+    stdin.isatty = lambda: True  # type: ignore[method-assign]
+    monkeypatch.setattr("sys.stdin", stdin)
+    path = write_full_profile(tmp_path, [], ["Microsoft.YourPhone"])
+    assert cli.main(["apply", "-p", str(path)]) == 0
+    appx = full["appx"]
+    assert isinstance(appx, FakeAppx) and bool(appx.removed) is removed
+
+
+def test_apply_reports_admin_skips(
+    full: dict[str, object], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_full_profile(tmp_path, ["system.long-paths", "explorer.compact-view"], [])
+    assert cli.main(["apply", "-p", str(path), "-y"]) == cli.EXIT_DIFFERENCES
+    out = capsys.readouterr().out
+    assert "1 of 2 done and verified" in out
+    assert "1 skipped" in out
+    assert "Restart Explorer" in out

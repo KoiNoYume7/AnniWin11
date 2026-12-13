@@ -20,7 +20,7 @@ from anniwin11.engine import Engine
 from anniwin11.models import ActionKind, Status
 from anniwin11.profile import AppSpec, AppsSection, Profile
 from anniwin11.providers.apps import AppsProvider, default_ignore_patterns, matches_any
-from anniwin11.system.winget import NO_PACKAGE_FOUND, REBOOT_REQUIRED_TO_FINISH
+from anniwin11.system.winget import NO_PACKAGE_FOUND, REBOOT_REQUIRED_TO_FINISH, InstalledPackage
 
 from .fakes import FakeWinget
 
@@ -182,3 +182,11 @@ def test_exception_in_one_action_is_contained() -> None:
     outcome = engine.apply(wanted, engine.plan(wanted, engine.inspect(wanted)))
     assert [r.ok for r in outcome.results] == [False, True]
     assert "disk on fire" in outcome.results[0].message
+
+
+def test_profile_without_apps_does_not_query_winget() -> None:
+    class Unreachable(FakeWinget):
+        def installed(self) -> list[InstalledPackage]:
+            raise AssertionError("winget must not be asked")
+
+    assert AppsProvider(Unreachable()).inspect(Profile()) == []

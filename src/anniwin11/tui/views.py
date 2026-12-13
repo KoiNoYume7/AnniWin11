@@ -123,9 +123,12 @@ def profile_summary() -> str:
     except ProfileError as error:
         return f"The profile has a problem:\n{error}"
     name = profile.name or "(unnamed)"
-    count = len(profile.apps.install)
+    counts = (
+        f"{len(profile.apps.install)} apps, {len(profile.settings.enable)} settings, "
+        f"{len(profile.debloat.remove)} preinstalled apps kept removed"
+    )
     return (
-        f"{name}: {count} apps\n{path}\n"
+        f"{name}: {counts}\n{path}\n"
         "Compare with 'AnniWin11 status'; this view shows it live from 0.4.0."
     )
 

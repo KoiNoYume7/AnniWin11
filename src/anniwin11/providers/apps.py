@@ -69,6 +69,8 @@ class AppsProvider:
         return dataclasses.replace(profile, apps=section)
 
     def inspect(self, profile: Profile) -> list[ItemState]:
+        if not profile.apps.install:
+            return []  # a profile without apps does not manage apps: no extras, no winget call
         installed = self._installed()
         states: list[ItemState] = []
         for spec in profile.apps.install:

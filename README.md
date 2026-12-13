@@ -7,9 +7,9 @@ Windows settings you prefer, the bloat you never want to see, the configs
 you back up. It compares the PC to that profile and closes the gap, on a
 fresh install or any day after.
 
-> **Status: 0.2.0, pre-alpha.** Apps work end to end: capture them into a
-> profile, see what is missing, install it. Windows settings, debloat and
-> backups follow; see the [roadmap](ROADMAP.md).
+> **Status: 0.3.0, pre-alpha.** Apps, Windows settings and debloat work
+> end to end: capture them into a profile, see what differs, fix it.
+> Backups follow; see the [roadmap](ROADMAP.md).
 
 ## What it does
 
@@ -19,6 +19,7 @@ fresh install or any day after.
 | Status | `AnniWin11 status` | Show what differs from the profile. |
 | Plan | `AnniWin11 plan` | List the changes `apply` would make. |
 | Apply | `AnniWin11 apply` | Make them, after showing the plan and asking once. |
+| Catalog | `AnniWin11 catalog` | List the settings and removable apps a profile can use. |
 | Backup | `AnniWin11 backup` / `restore` | *Coming in 0.5.0.* App configs and folders to a local or external drive, checksummed. |
 
 A fresh install is just `apply` on a new PC. Nothing is changed without a
@@ -43,8 +44,8 @@ A standalone `AnniWin11.exe` that needs no Python arrives with 0.6.0.
 ```powershell
 AnniWin11 capture          # write %APPDATA%\AnniWin11\profile.toml from this PC
 notepad $env:APPDATA\AnniWin11\profile.toml   # review, trim, add apps
-AnniWin11 status           # what is missing?
-AnniWin11 apply            # install it (asks first)
+AnniWin11 status           # what differs?
+AnniWin11 apply            # fix it (asks first)
 ```
 
 On a new PC: copy your profile over, then `AnniWin11 apply -p profile.toml`.
@@ -57,21 +58,30 @@ AnniWin11                        open the terminal interface
 AnniWin11 capture [-o FILE] [--name NAME] [--force]
 AnniWin11 status  [-p FILE] [--all]
 AnniWin11 plan    [-p FILE]
-AnniWin11 apply   [-p FILE] [--yes]
+AnniWin11 apply   [-p FILE] [--yes] [--no-restore-point]
+AnniWin11 catalog [settings | debloat]
 AnniWin11 --help | --version | --verbose
 ```
 
 Apps are installed with winget, silently, from the `winget` or `msstore`
-source. AnniWin11 never uninstalls anything.
+source. AnniWin11 never uninstalls an app you installed; it only removes
+the preinstalled apps you list under `[debloat]`.
+
+Settings and debloat entries come from a shipped, documented catalog
+(`AnniWin11 catalog`), never from free-form registry paths. Each entry
+has a risk level: before any medium-risk change, `apply` makes a system
+restore point and stops if it cannot (unless you say so). Settings for
+the whole machine need an elevated terminal; without one they are
+skipped and listed, everything else still runs.
 
 ### Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | Success; for `status`: nothing is missing |
-| 1 | `status`: something is missing; `apply`: an action failed |
+| 1 | `status`: something differs; `apply`: an action failed or was skipped |
 | 2 | Wrong usage, or a command that is not available yet |
-| 3 | Profile or system problem (no profile, invalid profile, winget missing) |
+| 3 | Profile or system problem (no profile, invalid profile, winget missing, no restore point with `--yes`) |
 | 130 | Stopped with Ctrl+C |
 
 ### Keys

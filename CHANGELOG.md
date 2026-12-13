@@ -7,7 +7,40 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Versions before 0.1.0 of this rewrite (the PowerShell suite, v0.1 to
 v0.8) are retired and live only in git history.
 
-## [0.2.0] - Unreleased
+## [0.3.0] - Unreleased
+
+Windows settings and debloat, on the same engine as apps.
+
+### Added
+
+- `[settings] enable` in the profile: Windows settings from a shipped,
+  documented catalog of 18 tweaks (Explorer, taskbar, Start, dark mode,
+  mouse, privacy, search, long paths). Each sets registry values and is
+  verified by reading them back.
+- `[debloat] remove`: 24 preinstalled apps (News, Weather, Clipchamp,
+  Copilot, Xbox, Phone Link, ...) kept removed for the current user.
+- Both catalogs reject unknown ids with a "did you mean" suggestion;
+  settings that change the same value cannot be combined.
+- `AnniWin11 catalog [settings|debloat]` lists every entry with its risk
+  and notes.
+- `capture` also records the catalog settings in effect and the catalog
+  apps that are absent; entries are commented with their titles.
+- Risk levels: a system restore point is made before medium-risk
+  changes. If that fails, `apply` asks; with `--yes` it stops unless
+  `--no-restore-point` is given.
+- Machine-wide settings need an elevated terminal: without one they are
+  marked in `plan`, skipped by `apply` and listed at the end.
+- `apply` says whether Explorer, the session or Windows must restart.
+- `status` reports each area in its own words (installed / applied /
+  removed).
+
+### Changed
+
+- A profile that lists no apps no longer asks winget and no longer
+  reports installed apps as "not in the profile".
+- The Overview counts settings and debloat entries too.
+
+## [0.2.0] - 2026-12-09
 
 Apps: the first area that works end to end.
 
