@@ -24,6 +24,7 @@ import pytest
 from anniwin11.profile import (
     AppSpec,
     AppsSection,
+    BackupSection,
     DebloatSection,
     Profile,
     ProfileError,
@@ -78,7 +79,32 @@ def test_toml_syntax_error_names_file(tmp_path: Path) -> None:
     ("data", "message"),
     [
         ({"aps": {}}, r"unknown section \[aps\]"),
-        ({"backup": {}}, r"planned for 0\.5\.0"),
+        ({"backup": {}}, "backup init FOLDER"),
+        ({"backup": {"destination": "E:\\B"}}, "32-character id"),
+        ({"backup": {"destination": "relative", "id": "a" * 32}}, "full path"),
+        ({"backup": {"destination": "E:\\B", "id": "a" * 32, "format": "rar"}}, "format"),
+        ({"backup": {"destination": "E:\\B", "id": "a" * 32, "keep": 0}}, "keep"),
+        ({"backup": {"destination": "E:\\B", "id": "a" * 32, "keep": True}}, "keep"),
+        (
+            {"backup": {"destination": "E:\\B", "id": "a" * 32, "include": ["ssh.keys"]}},
+            "include_secrets",
+        ),
+        (
+            {"backup": {"destination": "E:\\B", "id": "a" * 32, "include_secrets": ["git.config"]}},
+            "holds no secrets",
+        ),
+        (
+            {"backup": {"destination": "E:\\B", "id": "a" * 32, "include": ["git.cnfig"]}},
+            "did you mean 'git.config'",
+        ),
+        (
+            {"backup": {"destination": "E:\\B", "id": "a" * 32, "paths": ["notes"]}},
+            "full path",
+        ),
+        (
+            {"backup": {"destination": "E:\\B", "id": "a" * 32, "paths": ["C:\\x", "c:\\X"]}},
+            "listed twice",
+        ),
         ({"setings": {}}, "did you mean 'settings'"),
         ({"settings": {"enable": ["explorer.show-file-extension"]}}, "did you mean"),
         ({"settings": {"enable": ["no.such-thing"]}}, "unknown entry 'no.such-thing'"),
@@ -151,3 +177,25 @@ def test_render_empty_sections(tmp_path: Path) -> None:
     text = render_profile(Profile())
     assert "enable = []" in text and "remove = []" in text
     assert load_profile(write(tmp_path, text)) == Profile(source=str(tmp_path / "profile.toml"))
+
+
+def test_backup_section_round_trips(tmp_path: Path) -> None:
+    profile = Profile(
+        backup=BackupSection(
+            destination="E:\\AnniBackup",
+            id="0123456789abcdef0123456789abcdef",
+            format="zip",
+            keep=3,
+            include=("git.config", "vscode.settings"),
+            include_secrets=("ssh.keys",),
+            paths=("%USERPROFILE%\\Documents\\Notes",),
+        )
+    )
+    text = render_profile(profile)
+    assert "# Git configuration" in text
+    loaded = load_profile(write(tmp_path, text))
+    assert loaded.backup == profile.backup
+
+
+def test_profile_without_backup_explains_init() -> None:
+    assert "backup init" in render_profile(Profile())

@@ -21,9 +21,11 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import pytest
 from textual.pilot import Pilot
 from textual.widgets import Button, ContentSwitcher, Log, OptionList, Static
 
+from anniwin11.backup.destination import init_destination
 from anniwin11.engine import Engine
 from anniwin11.providers.apps import AppsProvider
 from anniwin11.providers.debloat import DebloatProvider
@@ -33,7 +35,7 @@ from anniwin11.tui.app import AnniWin11App
 from anniwin11.tui.dialogs import ConfirmDialog
 from anniwin11.tui.views import VIEWS
 
-from .fakes import FakeAppx, FakeRegistry, FakeRestorePoints, FakeWinget
+from .fakes import FakeAppx, FakeDrives, FakeRegistry, FakeRestorePoints, FakeWinget
 
 WIN11 = WindowsInfo(build=26100, edition="Professional")
 
@@ -62,6 +64,7 @@ class Machine:
     points: FakeRestorePoints = field(default_factory=FakeRestorePoints)
     elevated: bool = True
     engines_built: int = 0
+    drives: FakeDrives = field(default_factory=FakeDrives)
 
     def engine(self) -> Engine:
         self.engines_built += 1
@@ -90,6 +93,7 @@ def make_app(
         windows=WIN11,
         profile_path=path,
         engine_factory=machine.engine,
+        drives_factory=lambda: machine.drives,
         **kwargs,  # type: ignore[arg-type]
     )
     return app, machine
@@ -390,3 +394,62 @@ async def test_quit_is_refused_while_applying(tmp_path: Path) -> None:
         await pilot.pause()
         assert app.is_running
         app.state.applying = False
+
+
+# ── backup ─────────────────────────────────────────────────────────────
+
+
+def backup_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[str, Machine]:
+    home = tmp_path / "home"
+    (home / "notes").mkdir(parents=True)
+    (home / "notes" / "a.txt").write_text("hello", encoding="utf-8")
+    monkeypatch.setenv("USERPROFILE", str(home))
+    (tmp_path / "E").mkdir()
+    machine = Machine(drives=FakeDrives({tmp_path / "E": 7}))
+    folder = tmp_path / "E" / "AnniBackup"
+    marker = init_destination(folder, machine.drives).marker
+    profile = (
+        f"[backup]\ndestination = '{folder}'\nid = \"{marker.id}\"\n"
+        "paths = ['%USERPROFILE%\\notes']\n"
+    )
+    return profile, machine
+
+
+async def test_backup_view_backs_up_and_verifies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile, machine = backup_profile(tmp_path, monkeypatch)
+    app, _ = make_app(tmp_path, profile=profile, machine=machine)
+    async with app.run_test() as pilot:
+        await settle(app, pilot)
+        await pilot.press("5")
+        await pilot.pause()
+        assert "AnniBackup" in card(app, "bk-dest")
+        assert "No backups yet" in card(app, "bk-list")
+
+        await pilot.press("b")
+        await settle(app, pilot)
+        assert "1 files" in card(app, "bk-list")
+        assert "checked" in text(app, "#bk-progress")
+
+        await pilot.press("v")
+        await settle(app, pilot)
+        assert "all 1 files match" in text(app, "#bk-progress")
+
+
+async def test_backup_view_without_drive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    profile, machine = backup_profile(tmp_path, monkeypatch)
+    machine.drives = FakeDrives({})
+    (tmp_path / "E" / "AnniBackup" / "anniwin11-backup.json").unlink()
+    app, _ = make_app(tmp_path, profile=profile, machine=machine)
+    async with app.run_test() as pilot:
+        await settle(app, pilot)
+        assert "Connect the backup drive" in card(app, "bk-dest")
+        assert app.query_one("#backup-button", Button).disabled
+
+
+async def test_backup_view_without_section(tmp_path: Path) -> None:
+    app, _ = make_app(tmp_path)
+    async with app.run_test() as pilot:
+        await settle(app, pilot)
+        assert "backup init" in card(app, "bk-dest")

@@ -1,0 +1,91 @@
+# AnniWin11 - declarative Windows 11 setup, sync and backup
+# Copyright (C) 2026 KoiNoYume7
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# App configs AnniWin11 can back up. A profile picks them by id:
+#
+#     [backup]
+#     include = ["git.config", "vscode.settings"]
+#
+# Each path is a file or a folder, written with environment variables so a
+# backup restores onto another PC or user name. Paths that do not exist on
+# a PC are skipped.
+#
+#   secret = true   the entry holds keys or tokens. It can only be backed
+#                   up when listed under include_secrets, because backups
+#                   are not encrypted.
+
+[[config]]
+id = "git.config"
+title = "Git configuration"
+description = "Your name, email, aliases and other global git settings."
+paths = ["%USERPROFILE%\\.gitconfig"]
+
+[[config]]
+id = "ssh.config"
+title = "SSH client configuration"
+description = "Host aliases and options from the SSH config file; no keys."
+paths = ["%USERPROFILE%\\.ssh\\config"]
+
+[[config]]
+id = "ssh.keys"
+title = "SSH keys"
+description = "The whole .ssh folder, private keys included."
+paths = ["%USERPROFILE%\\.ssh"]
+secret = true
+
+[[config]]
+id = "vscode.settings"
+title = "VS Code settings"
+description = "User settings, key bindings and snippets of Visual Studio Code."
+paths = [
+  "%APPDATA%\\Code\\User\\settings.json",
+  "%APPDATA%\\Code\\User\\keybindings.json",
+  "%APPDATA%\\Code\\User\\snippets",
+]
+
+[[config]]
+id = "windows-terminal.settings"
+title = "Windows Terminal settings"
+description = "Profiles, colour schemes and key bindings of Windows Terminal."
+paths = [
+  "%LOCALAPPDATA%\\Packages\\Microsoft.WindowsTerminal_8wekyb3d8bbwe\\LocalState\\settings.json",
+]
+
+[[config]]
+id = "powershell.profile"
+title = "PowerShell profiles"
+description = "Profile scripts of PowerShell 7 and Windows PowerShell 5.1."
+paths = [
+  "%USERPROFILE%\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1",
+  "%USERPROFILE%\\Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1",
+]
+
+[[config]]
+id = "winget.settings"
+title = "winget settings"
+description = "Settings of the Windows Package Manager."
+paths = [
+  "%LOCALAPPDATA%\\Packages\\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\\LocalState\\settings.json",
+]
+
+[[config]]
+id = "npm.config"
+title = "npm configuration"
+description = "Global npm settings; often holds registry tokens."
+paths = ["%USERPROFILE%\\.npmrc"]
+secret = true

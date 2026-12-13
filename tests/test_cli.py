@@ -17,6 +17,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import io
+import re
 from pathlib import Path
 
 import pytest
@@ -29,7 +30,7 @@ from anniwin11.providers.debloat import DebloatProvider
 from anniwin11.providers.settings import SettingsProvider
 from anniwin11.system.winget import NO_PACKAGE_FOUND, WingetError
 
-from .fakes import FakeAppx, FakeRegistry, FakeRestorePoints, FakeWinget
+from .fakes import FakeAppx, FakeDrives, FakeRegistry, FakeRestorePoints, FakeWinget
 
 
 @pytest.fixture
@@ -62,18 +63,8 @@ def test_help_lists_every_command(capsys: pytest.CaptureFixture[str]) -> None:
         cli.main(["--help"])
     out = capsys.readouterr().out
     assert out.startswith("usage: AnniWin11")
-    for name in ("tui", "capture", "status", "plan", "apply", *cli.PLANNED):
+    for name in ("tui", "capture", "status", "plan", "apply", "catalog", "backup", "restore"):
         assert name in out
-
-
-@pytest.mark.parametrize("command", sorted(cli.PLANNED))
-def test_planned_commands_say_when_they_arrive(
-    command: str, capsys: pytest.CaptureFixture[str]
-) -> None:
-    assert cli.main([command]) == cli.EXIT_USAGE
-    err = capsys.readouterr().err
-    assert "not available yet" in err
-    assert cli.PLANNED[command][1] in err
 
 
 @pytest.mark.parametrize("argv", [[], ["tui"]])
@@ -382,3 +373,97 @@ def test_tui_takes_a_profile(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     monkeypatch.setattr(cli, "run_tui", lambda profile=None: opened.append(profile) or 0)
     assert cli.main(["tui", "-p", str(tmp_path / "p.toml")]) == 0
     assert opened == [tmp_path / "p.toml"]
+
+
+# ── 0.5: backup and restore ────────────────────────────────────────────
+
+
+@pytest.fixture
+def backup_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> tuple[Path, Path]:
+    """A fake home, a fake E: drive with a prepared folder, and a profile using it."""
+    home = tmp_path / "home"
+    (home / "notes").mkdir(parents=True)
+    (home / "notes" / "a.txt").write_text("hello", encoding="utf-8")
+    monkeypatch.setenv("USERPROFILE", str(home))
+    (tmp_path / "E").mkdir()
+    drives = FakeDrives({tmp_path / "E": 4242})
+    monkeypatch.setattr(cli, "build_drives", lambda: drives)
+
+    folder = tmp_path / "E" / "AnniBackup"
+    assert cli.main(["backup", "init", str(folder)]) == 0
+    out = capsys.readouterr().out
+    backup_id = re.search(r'id = "([0-9a-f]{32})"', out)
+    assert backup_id is not None
+    profile = tmp_path / "profile.toml"
+    profile.write_text(
+        "[backup]\n"
+        f"destination = '{folder}'\n"
+        f'id = "{backup_id.group(1)}"\n'
+        "keep = 2\n"
+        "paths = ['%USERPROFILE%\\notes']\n",
+        encoding="utf-8",
+    )
+    return profile, home
+
+
+def test_backup_list_verify_restore(
+    backup_setup: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    profile, home = backup_setup
+    assert cli.main(["backup", "-p", str(profile)]) == 0
+    assert "1 files" in capsys.readouterr().out
+
+    assert cli.main(["backup", "list", "-p", str(profile)]) == 0
+    assert "1 files" in capsys.readouterr().out
+    assert cli.main(["backup", "verify", "-p", str(profile)]) == 0
+    assert "all 1 files match" in capsys.readouterr().out
+
+    (home / "notes" / "a.txt").write_text("edited", encoding="utf-8")
+    assert cli.main(["restore", "-p", str(profile), "-y"]) == 0
+    out = capsys.readouterr().out
+    assert "1 files restored and checked" in out
+    assert (home / "notes" / "a.txt").read_text(encoding="utf-8") == "hello"
+    assert (home / "notes" / "a.txt.anniwin11-old").read_text(encoding="utf-8") == "edited"
+
+
+def test_restore_asks_and_no_changes_nothing(
+    backup_setup: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile, home = backup_setup
+    assert cli.main(["backup", "-p", str(profile)]) == 0
+    (home / "notes" / "a.txt").write_text("edited", encoding="utf-8")
+    stdin = io.StringIO("n\n")
+    stdin.isatty = lambda: True  # type: ignore[method-assign]
+    monkeypatch.setattr("sys.stdin", stdin)
+    assert cli.main(["restore", "-p", str(profile)]) == 0
+    assert (home / "notes" / "a.txt").read_text(encoding="utf-8") == "edited"
+
+
+def test_backup_without_drive_is_an_error(
+    backup_setup: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    profile, _ = backup_setup
+    monkeypatch.setattr(cli, "build_drives", lambda: FakeDrives({}))
+    marker = next(profile.parent.glob("E/AnniBackup/anniwin11-backup.json"))
+    marker.rename(marker.with_suffix(".moved"))  # as if the drive were unplugged
+    assert cli.main(["backup", "-p", str(profile)]) == cli.EXIT_ERROR
+    assert "Connect the backup drive" in capsys.readouterr().err
+
+
+def test_backup_without_section_explains_init(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "p.toml"
+    path.write_text("[profile]\nname = 'x'\n", encoding="utf-8")
+    assert cli.main(["backup", "-p", str(path)]) == cli.EXIT_ERROR
+    assert "backup init" in capsys.readouterr().err
+
+
+def test_catalog_backup_marks_secrets(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["catalog", "backup"]) == 0
+    out = capsys.readouterr().out
+    assert "ssh.keys" in out and "include_secrets" in out

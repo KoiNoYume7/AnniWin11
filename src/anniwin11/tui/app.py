@@ -27,6 +27,7 @@ the interface thread and every view renders the shared :class:`TuiState`.
 """
 
 import logging
+import platform
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -43,24 +44,51 @@ from textual.widgets import Button, ContentSwitcher, Footer, OptionList, Static
 from textual.widgets.option_list import Option
 
 from .. import APP_NAME, __version__
+from ..backup import BackupError
+from ..backup.destination import Destination, resolve
+from ..backup.store import (
+    BackupInfo,
+    BackupResult,
+    VerifyResult,
+    list_backups,
+    make_backup,
+    verify_backup,
+)
 from ..engine import Engine
 from ..models import Action, ActionResult, ApplyOutcome, Plan, Report
 from ..profile import Profile, ProfileError, default_profile_path, load_profile
+from ..system.drives import Drives
 from ..system.restore_point import RestorePointResult
 from ..system.windows import WindowsInfo, detect
 from .dialogs import ConfirmDialog
 from .state import TuiState
-from .views import VIEWS, ApplyView, DifferencesView, LogForwarder, LogsView, StateView, build_view
+from .views import (
+    VIEWS,
+    ApplyView,
+    BackupView,
+    DifferencesView,
+    LogForwarder,
+    LogsView,
+    StateView,
+    build_view,
+)
 
 log = logging.getLogger(__name__)
 
 EngineFactory = Callable[[], Engine]
+DrivesFactory = Callable[[], Drives]
 
 
 def _default_engine() -> Engine:
     from ..cli import build_engine
 
     return build_engine()
+
+
+def _default_drives() -> Drives:
+    from ..cli import build_drives
+
+    return build_drives()
 
 
 class AnniWin11App(AnniApp):
@@ -74,6 +102,8 @@ class AnniWin11App(AnniApp):
         Binding("r", "check", "Check again"),
         Binding("a", "apply", "Apply"),
         Binding("t", "toggle_in_sync", "In sync"),
+        Binding("b", "back_up", "Back up"),
+        Binding("v", "verify_backup", "Verify"),
     ]
 
     def __init__(
@@ -82,6 +112,7 @@ class AnniWin11App(AnniApp):
         windows: WindowsInfo | None = None,
         profile_path: Path | None = None,
         engine_factory: EngineFactory | None = None,
+        drives_factory: DrivesFactory | None = None,
         check_on_start: bool = True,
         **kwargs: Any,
     ) -> None:
@@ -89,6 +120,7 @@ class AnniWin11App(AnniApp):
         self.windows = windows if windows is not None else detect()
         self.state = TuiState(profile_path=profile_path or default_profile_path())
         self._engine_factory = engine_factory or _default_engine
+        self._drives_factory = drives_factory or _default_drives
         self._engine: Engine | None = None
         self._check_on_start = check_on_start
         self._log_handler: LogForwarder | None = None
@@ -160,6 +192,14 @@ class AnniWin11App(AnniApp):
             return True if self.state.can_apply else None  # None: shown, disabled
         if action == "toggle_in_sync":
             return self.current_view == "differences"
+        if action == "back_up":
+            if self.current_view != "backup":
+                return False
+            return True if self.state.can_back_up else None
+        if action == "verify_backup":
+            if self.current_view != "backup":
+                return False
+            return True if self.state.backups and not self.state.busy else None
         return True
 
     # ── state ───────────────────────────────────────────────────────────
@@ -194,6 +234,7 @@ class AnniWin11App(AnniApp):
         except ProfileError as error:
             self.call_from_thread(self._checked, None, None, None, str(error))
             return
+        self._find_backups(profile)
         try:
             engine = self._engine_now()
             log.info("checking this PC against %s", path)
@@ -229,6 +270,111 @@ class AnniWin11App(AnniApp):
             log.info(
                 "check done: %d differences, %d changes planned", len(report.missing), len(plan)
             )
+        self._render_state()
+
+    def _find_backups(self, profile: Profile) -> None:
+        """Runs in the check worker: locate the backup folder and list its backups."""
+        destination: Destination | None = None
+        backups: list[BackupInfo] = []
+        error: str | None = None
+        if profile.backup is not None:
+            try:
+                destination = resolve(profile.backup, self._drives_factory())
+                backups = list_backups(destination.folder, destination.marker.id)
+            except (BackupError, OSError) as problem:
+                error = str(problem)
+        self.call_from_thread(self._backups_found, destination, tuple(backups), error)
+
+    def _backups_found(
+        self,
+        destination: Destination | None,
+        backups: tuple[BackupInfo, ...],
+        error: str | None,
+    ) -> None:
+        self.state.backup_destination = destination
+        self.state.backups = backups
+        self.state.backup_error = error
+        self._render_state()
+
+    # ── backing up ──────────────────────────────────────────────────────
+
+    def action_back_up(self) -> None:
+        if not self.state.can_back_up:
+            return
+        self.state.backing_up = True
+        self.query_one(BackupView).note("[$text-muted]Backing up …[/]")
+        self._render_state()
+        self._backup_worker()
+
+    @on(Button.Pressed, "#backup-button")
+    def _backup_button(self) -> None:
+        self.action_back_up()
+
+    @work(thread=True, exclusive=True, group="backup", exit_on_error=False)
+    def _backup_worker(self) -> None:
+        state = self.state
+        assert state.profile is not None and state.profile.backup is not None
+        assert state.backup_destination is not None
+        backup, destination = state.profile.backup, state.backup_destination
+        view = self.query_one(BackupView)
+        last = [0.0]
+
+        def progress(done: int, total: int, what: str) -> None:
+            import time
+
+            now = time.monotonic()
+            if now - last[0] > 0.25 or done == total:
+                last[0] = now
+                self.call_from_thread(view.note, f"[$text-muted]{done}/{total} {escape(what)}[/]")
+
+        try:
+            log.info("backing up to %s", destination.folder)
+            result = make_backup(backup, destination, computer=platform.node(), progress=progress)
+            for problem in result.manifest.problems:
+                log.warning("not backed up: %s", problem)
+            backups = list_backups(destination.folder, destination.marker.id)
+        except (BackupError, OSError) as error:
+            log.error("backup failed: %s", error)
+            self.call_from_thread(self._backup_failed, str(error))
+            return
+        log.info("backup %s done: %d files", result.name, result.manifest.files)
+        self.call_from_thread(self._backed_up, result, tuple(backups))
+
+    def _backed_up(self, result: BackupResult, backups: tuple[BackupInfo, ...]) -> None:
+        self.query_one(BackupView).done(result)
+        self.state.backing_up = False
+        self.state.backups = backups
+        self._render_state()
+
+    def _backup_failed(self, message: str) -> None:
+        self.query_one(BackupView).note(f"[$error]Backup failed:[/] {escape(message)}")
+        self.state.backing_up = False
+        self._render_state()
+
+    def action_verify_backup(self) -> None:
+        if self.state.busy or not self.state.backups:
+            return
+        newest = self.state.backups[-1]
+        self.state.backing_up = True
+        self.query_one(BackupView).note(f"[$text-muted]Checking {escape(newest.name)} …[/]")
+        self._render_state()
+        self._verify_worker(newest)
+
+    @work(thread=True, exclusive=True, group="backup", exit_on_error=False)
+    def _verify_worker(self, info: BackupInfo) -> None:
+        try:
+            result = verify_backup(info.path)
+        except (BackupError, OSError) as error:
+            self.call_from_thread(self._backup_failed, str(error))
+            return
+        log.info(
+            "verified %s: %d files, %d problems", info.name, result.checked, len(result.problems)
+        )
+        self.call_from_thread(self._verified, info.name, result)
+
+    def _verified(self, name: str, result: VerifyResult) -> None:
+        self.query_one(BackupView).verified(name, result)
+        self.state.backing_up = False
         self._render_state()
 
     # ── applying ────────────────────────────────────────────────────────
@@ -354,9 +500,9 @@ class AnniWin11App(AnniApp):
         view.show(self.state)
 
     async def action_quit(self) -> None:
-        if self.state.applying:
+        if self.state.applying or self.state.backing_up:
             self.notify(
-                "Changes are being applied. AnniWin11 closes once every one is checked.",
+                "AnniWin11 is still applying or backing up. It can close once that is done.",
                 severity="warning",
             )
             return

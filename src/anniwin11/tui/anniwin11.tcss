@@ -181,3 +181,7 @@ ConfirmDialog {
 #dialog-buttons Button {
     margin-left: 2;
 }
+
+#backup-button {
+    margin: 0 0 1 0;
+}

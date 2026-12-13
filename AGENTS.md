@@ -8,8 +8,8 @@ A Python tool that describes how a Windows 11 PC should look (a TOML
 profile) and closes the gap: capture, status, apply, backup / restore.
 Rewritten from scratch in December 2026; the old PowerShell suite is gone
 from the tree and lives only in git history. Design: `docs/ARCHITECTURE.md`.
-Milestones: `ROADMAP.md`. Current version: 0.4.0 (apps via winget, Windows
-settings via the registry, debloat via AppX; working TUI). Profile format: `docs/profile.md`.
+Milestones: `ROADMAP.md`. Current version: 0.5.0 (apps via winget, Windows
+settings via the registry, debloat via AppX, backup / restore; TUI). Profile format: `docs/profile.md`.
 
 ## Layout
 
@@ -21,15 +21,19 @@ src/anniwin11/
     profile.py        load / validate / render TOML profiles
     engine.py         inspect -> plan -> apply -> verify across providers
     providers/        base.py (contract), apps.py, settings.py, debloat.py
+    backup/           destination (marker), manifest, store, restore
     catalog/          shipped data: apps.toml (capture ignore list),
-                      settings.toml (tweaks), debloat.toml (removable apps)
+                      settings.toml (tweaks), debloat.toml (removable apps),
+                      backup.toml (app configs)
     system/           the ONLY code that touches Windows: winget, registry,
-                      appx + restore_point (via powershell.py), windows
+                      appx + restore_point (via powershell.py), drives,
+                      windows
     tui/              Textual app (workers: check, restore point, apply),
                       state.py (TuiState), views.py, dialogs.py, anniwin11.tcss
 tests/                pytest; conftest isolates %APPDATA% / %LOCALAPPDATA%;
                       fakes.py has FakeWinget, FakeRegistry, FakeAppx,
-                      FakeRestorePoints, used instead of the real ones
+                      FakeRestorePoints, FakeDrives, used instead of the
+                      real ones
 ```
 
 Shared code lives in the sibling repo `..\Anni` (package `anni`):
@@ -79,6 +83,12 @@ from the action's own result alone.
   stores results in `TuiState` and calls `show(state)` on every view.
   Tests pass `engine_factory=` with fakes; never let a TUI test build
   the real engine.
+- Backups must never be written anywhere but a folder whose marker id and
+  volume serial match (`backup.destination.resolve`). Never weaken that,
+  never auto-create a destination, never delete anything in it that is
+  not a backup carrying its id. Tests use `FakeDrives` with tmp folders.
+- Backup tests set `USERPROFILE` to a tmp folder; never back up or
+  restore real user files in tests.
 - Don't name a widget method `_render`: it overrides Textual's own.
 - Admin-only actions (HKLM settings) are skipped, not failed, in a
   non-elevated process; the engine marks them `skipped`.

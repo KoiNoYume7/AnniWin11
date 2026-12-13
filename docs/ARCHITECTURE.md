@@ -62,7 +62,9 @@ remove = ["Microsoft.BingNews"]
 
 [backup]
 destination = "E:\\AnniBackup"
-include = ["%APPDATA%\\Code\\User\\settings.json"]
+id = "3f9c0e1a5b7d4c2e8f6a1b3c5d7e9f01"
+include = ["git.config", "vscode.settings"]
+paths = ["%USERPROFILE%\\Documents\\Notes"]
 ```
 
 ## Layout
@@ -84,13 +86,18 @@ src/anniwin11/
         settings.py        registry values from catalog/settings.toml
         debloat.py         AppX packages from catalog/debloat.toml
     catalog/           shipped data: apps.toml, settings.toml, debloat.toml
-    backup/            manifest, copy, SHA-256 verify, restore    (0.5)
+    backup/            not a provider: backups are snapshots, not a desired state
+        destination.py     marker + volume serial; finds the folder on any letter
+        manifest.py        manifest.json, SHA-256 per file, path safety
+        store.py           scan, write (folder / zip), read back, list, prune
+        restore.py         plan, verified copy, keep .anniwin11-old
     system/            the only code that touches Windows
         winget.py          `winget export` JSON + silent installs
         registry.py        winreg, 64-bit view
         powershell.py      Windows PowerShell 5.1 runner
         appx.py            Get-AppxPackage / Remove-AppxPackage
         restore_point.py   Checkpoint-Computer
+        drives.py          drive letters, volume serials (no 'insert disk' popups)
         windows.py         version detection, elevation check
     tui/               Textual app, views, stylesheet
         app.py             state + workers (check, restore point, apply)

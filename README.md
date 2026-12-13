@@ -7,9 +7,9 @@ Windows settings you prefer, the bloat you never want to see, the configs
 you back up. It compares the PC to that profile and closes the gap, on a
 fresh install or any day after.
 
-> **Status: 0.4.0, pre-alpha.** Apps, Windows settings and debloat work
-> end to end, from the command line or the terminal interface: capture
-> them into a profile, see what differs, fix it. Backups follow; see the
+> **Status: 0.5.0, pre-alpha.** Apps, Windows settings, debloat and
+> backups work end to end, from the command line or the terminal
+> interface. Next: fresh-install bootstrap and a standalone .exe; see the
 > [roadmap](ROADMAP.md).
 
 ## What it does
@@ -21,7 +21,7 @@ fresh install or any day after.
 | Plan | `AnniWin11 plan` | List the changes `apply` would make. |
 | Apply | `AnniWin11 apply` | Make them, after showing the plan and asking once. |
 | Catalog | `AnniWin11 catalog` | List the settings and removable apps a profile can use. |
-| Backup | `AnniWin11 backup` / `restore` | *Coming in 0.5.0.* App configs and folders to a local or external drive, checksummed. |
+| Backup | `AnniWin11 backup` / `restore` | App configs and folders to a local or external drive, checksummed and verified. |
 
 A fresh install is just `apply` on a new PC. Nothing is changed without a
 plan you have seen, and every change is checked again afterwards.
@@ -60,7 +60,10 @@ AnniWin11 capture [-o FILE] [--name NAME] [--force]
 AnniWin11 status  [-p FILE] [--all]
 AnniWin11 plan    [-p FILE]
 AnniWin11 apply   [-p FILE] [--yes] [--no-restore-point]
-AnniWin11 catalog [settings | debloat]
+AnniWin11 catalog [settings | debloat | backup]
+AnniWin11 backup  [run | list | verify [NAME]] [-p FILE]
+AnniWin11 backup  init FOLDER [--adopt]
+AnniWin11 restore [NAME | PATH] [-p FILE] [--only ID]... [--yes]
 AnniWin11 --help | --version | --verbose
 ```
 
@@ -99,6 +102,35 @@ skipped and listed, everything else still runs.
 | `ctrl+p` | Command palette |
 | `ctrl+q` | Quit |
 
+## Backups
+
+```powershell
+AnniWin11 backup init E:\AnniBackup   # once: prepares the folder, prints the profile lines
+AnniWin11 backup                      # make a backup (checked before it counts)
+AnniWin11 backup list                 # what is there
+AnniWin11 restore                     # restore the newest one (lists every file, asks first)
+```
+
+- **The right drive, every time.** `backup init` writes a marker with a
+  random id and the drive's volume serial number. A backup only goes to a
+  folder whose marker matches the profile, on that same drive; if the
+  drive comes back under another letter, the same folder is found there.
+  No match, or two matches, and nothing is written.
+- **Plain folder or one .zip** (`format = "zip"`), each with a
+  `manifest.json` holding a SHA-256 for every file. The .zip is a standard
+  ZIP64 file: Explorer, 7-Zip or AnniZip can open it.
+- **Checked twice.** Every new backup is read back and compared with its
+  checksums before it counts; `backup verify` checks again any time.
+- **Dated backups**, `keep = 5` by default. Older ones are removed only
+  after a new complete backup exists, and only ones in this folder that
+  carry its id.
+- **Restore never destroys.** A file that differs from the backup is kept
+  next to it as `<name>.anniwin11-old`; identical files are left alone;
+  every restored file is checked against the manifest first.
+- **Secrets stay out by default.** SSH keys and token files can only be
+  backed up when listed under `include_secrets`: backups are not
+  encrypted.
+
 ## Terminal interface
 
 `AnniWin11` without a command opens it and checks the PC right away, in
@@ -110,6 +142,7 @@ the background (read-only: winget, registry, Store apps).
 | Differences | What is missing, not applied or still installed; apps not in the profile |
 | Plan | Every change `apply` would make, marked admin / risk / restart |
 | Apply | One button: confirm in a dialog, then live progress and the verified result |
+| Backup | The backup folder, its backups; `b` backs up, `v` checks the newest |
 | Logs | What AnniWin11 is doing, as it happens |
 
 The confirm dialog has Cancel focused, so Enter alone never applies.
@@ -134,6 +167,7 @@ The chosen palette is remembered and shared by every Anni tool.
 |---|---|
 | Your profile (default) | `%APPDATA%\AnniWin11\profile.toml` |
 | Logs | `%LOCALAPPDATA%\AnniWin11\logs\` |
+| Backups | The folder you prepared with `AnniWin11 backup init` |
 | Shared settings, your palettes | `%APPDATA%\Anni\` |
 
 AnniWin11 never writes into its own folder.

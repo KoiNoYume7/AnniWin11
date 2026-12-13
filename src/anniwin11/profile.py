@@ -43,24 +43,38 @@ Errors name the file and the exact key, so a typo is quick to find.
 """
 
 import difflib
+import os
+import re
 import tomllib
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from anni.paths import app_paths
 
 from . import APP_NAME, __version__
-from .catalog import DebloatDef, SettingDef, conflicts, debloat_catalog, settings_catalog
+from .catalog import (
+    BackupDef,
+    DebloatDef,
+    SettingDef,
+    backup_catalog,
+    conflicts,
+    debloat_catalog,
+    settings_catalog,
+)
 
 #: Package sources AnniWin11 can install from.
 SOURCES = ("winget", "msstore")
 DEFAULT_SOURCE = "winget"
 
-#: Sections a later release will understand, and which release that is.
-FUTURE_SECTIONS = {"backup": "0.5.0"}
-SECTIONS = ("profile", "apps", "settings", "debloat")
+SECTIONS = ("profile", "apps", "settings", "debloat", "backup")
+
+BACKUP_FORMATS = ("folder", "zip")
+DEFAULT_KEEP = 5
+MAX_KEEP = 100
+#: Identifies a backup destination; written into its marker by 'backup init'.
+BACKUP_ID = re.compile(r"^[0-9a-f]{32}$")
 
 PROFILE_FILE = "profile.toml"
 
@@ -103,11 +117,28 @@ class DebloatSection:
 
 
 @dataclass(frozen=True)
+class BackupSection:
+    destination: str
+    """The folder 'AnniWin11 backup init' prepared, as written in the profile."""
+    id: str
+    """The id in that folder's marker; the folder only counts when it matches."""
+    format: str = "folder"
+    keep: int = DEFAULT_KEEP
+    include: tuple[str, ...] = ()
+    """Catalog ids of app configs."""
+    include_secrets: tuple[str, ...] = ()
+    """Catalog ids of entries holding keys or tokens, opted in one by one."""
+    paths: tuple[str, ...] = ()
+    """Your own files and folders."""
+
+
+@dataclass(frozen=True)
 class Profile:
     name: str = ""
     apps: AppsSection = field(default_factory=AppsSection)
     settings: SettingsSection = field(default_factory=SettingsSection)
     debloat: DebloatSection = field(default_factory=DebloatSection)
+    backup: BackupSection | None = None
     source: str = ""
     """Where the profile was loaded from, for messages."""
 
@@ -144,11 +175,6 @@ def parse_profile(data: Mapping[str, object], source: str = "") -> Profile:
     for section in data:
         if section in SECTIONS:
             continue
-        if section in FUTURE_SECTIONS:
-            raise fail(
-                f"[{section}] is not supported yet (planned for {FUTURE_SECTIONS[section]}); "
-                "remove it for now"
-            )
         valid = ", ".join(f"[{name}]" for name in SECTIONS)
         raise fail(f"unknown section [{section}]{_suggest(section, SECTIONS)}; valid: {valid}")
 
@@ -179,12 +205,89 @@ def parse_profile(data: Mapping[str, object], source: str = "") -> Profile:
         debloat.get("remove", []), "[debloat] remove", list(debloat_catalog()), fail
     )
 
+    backup = _parse_backup(data["backup"], fail) if "backup" in data else None
+
     return Profile(
         name=name,
         apps=AppsSection(install=install, ignore=ignore),
         settings=SettingsSection(enable=enable),
         debloat=DebloatSection(remove=remove),
+        backup=backup,
         source=source,
+    )
+
+
+def _parse_backup(value: object, fail: _Fail) -> BackupSection:
+    if not isinstance(value, dict):
+        raise fail("[backup] must be a table")
+    keys = ("destination", "id", "format", "keep", "include", "include_secrets", "paths")
+    _only_keys(value, "backup", keys, fail)
+
+    destination = value.get("destination")
+    if not isinstance(destination, str) or not destination.strip():
+        raise fail(
+            "[backup] destination is missing. Run 'AnniWin11 backup init FOLDER' to prepare "
+            "a backup folder; it prints the lines to add here"
+        )
+    if not PureWindowsPath(os.path.expandvars(destination)).is_absolute():
+        raise fail(f"[backup] destination must be a full path, like E:\\Backups: {destination}")
+
+    backup_id = value.get("id")
+    if not isinstance(backup_id, str) or not BACKUP_ID.match(backup_id):
+        raise fail(
+            "[backup] id must be the 32-character id 'AnniWin11 backup init' printed; "
+            "it makes sure backups only ever go to that folder"
+        )
+
+    backup_format = value.get("format", "folder")
+    if backup_format not in BACKUP_FORMATS:
+        raise fail(f"[backup] format must be one of {', '.join(BACKUP_FORMATS)}")
+
+    keep = value.get("keep", DEFAULT_KEEP)
+    if not isinstance(keep, int) or isinstance(keep, bool) or not 1 <= keep <= MAX_KEEP:
+        raise fail(f"[backup] keep must be a whole number from 1 to {MAX_KEEP}")
+
+    catalog = backup_catalog()
+    plain = [entry_id for entry_id, entry in catalog.items() if not entry.secret]
+    secret = [entry_id for entry_id, entry in catalog.items() if entry.secret]
+
+    raw_include = _string_list(value.get("include", []), "[backup] include", fail)
+    for entry in raw_include:
+        if entry.casefold() in {item.casefold() for item in secret}:
+            raise fail(
+                f"[backup] include: '{entry}' holds keys or tokens and backups are not "
+                "encrypted. To back it up anyway, list it under include_secrets"
+            )
+    include = _catalog_ids(list(raw_include), "[backup] include", plain, fail)
+
+    raw_secrets = _string_list(value.get("include_secrets", []), "[backup] include_secrets", fail)
+    for entry in raw_secrets:
+        if entry.casefold() in {item.casefold() for item in plain}:
+            raise fail(
+                f"[backup] include_secrets: '{entry}' holds no secrets; list it under include"
+            )
+    include_secrets = _catalog_ids(list(raw_secrets), "[backup] include_secrets", secret, fail)
+
+    paths = _string_list(value.get("paths", []), "[backup] paths", fail)
+    seen: set[str] = set()
+    for path in paths:
+        if not PureWindowsPath(os.path.expandvars(path)).is_absolute():
+            raise fail(
+                f"[backup] paths: '{path}' must be a full path, like "
+                "%USERPROFILE%\\Documents\\Notes"
+            )
+        if path.casefold() in seen:
+            raise fail(f"[backup] paths: '{path}' is listed twice")
+        seen.add(path.casefold())
+
+    return BackupSection(
+        destination=destination,
+        id=backup_id,
+        format=backup_format,
+        keep=keep,
+        include=include,
+        include_secrets=include_secrets,
+        paths=paths,
     )
 
 
@@ -305,11 +408,37 @@ def render_profile(profile: Profile, *, today: date | None = None) -> str:
         "# Preinstalled apps to keep removed. 'AnniWin11 catalog debloat' lists them all.",
         *_id_list("remove", profile.debloat.remove, _titles(debloat_catalog())),
         "",
+        *_render_backup(profile.backup),
     ]
     return "\n".join(lines)
 
 
-def _titles(catalog: Mapping[str, SettingDef] | Mapping[str, DebloatDef]) -> dict[str, str]:
+def _render_backup(backup: BackupSection | None) -> list[str]:
+    if backup is None:
+        return [
+            "# Backups: run 'AnniWin11 backup init FOLDER' (for example on an external",
+            "# drive) and add the [backup] lines it prints. Reference: docs/profile.md",
+            "",
+        ]
+    titles = _titles(backup_catalog())
+    return [
+        "[backup]",
+        f"destination = {_toml_string(backup.destination)}",
+        f"id = {_toml_string(backup.id)}",
+        f'format = {_toml_string(backup.format)}   # or "zip" / "folder"',
+        f"keep = {backup.keep}   # dated backups to keep; older ones are removed",
+        "# App configs. 'AnniWin11 catalog backup' lists them all.",
+        *_id_list("include", backup.include, titles),
+        *_id_list("include_secrets", backup.include_secrets, titles),
+        "# Your own files and folders.",
+        "paths = [" + ", ".join(_toml_string(p) for p in backup.paths) + "]",
+        "",
+    ]
+
+
+def _titles(
+    catalog: Mapping[str, SettingDef] | Mapping[str, DebloatDef] | Mapping[str, BackupDef],
+) -> dict[str, str]:
     return {entry_id: entry.title for entry_id, entry in catalog.items()}
 
 

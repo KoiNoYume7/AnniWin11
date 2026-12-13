@@ -37,8 +37,9 @@ from textual.markup import escape
 from textual.widgets import Button, Log, Static
 
 from .. import APP_NAME
+from ..backup.store import BackupResult, VerifyResult
 from ..models import Action, ActionResult, ApplyOutcome, ItemState, Report, Restart, Risk, Status
-from ..output import AREAS, RESTART_HINTS, AreaWords
+from ..output import AREAS, RESTART_HINTS, AreaWords, format_size
 from .state import TuiState
 
 if TYPE_CHECKING:
@@ -65,14 +66,7 @@ VIEWS: tuple[View, ...] = (
     View("differences", "Differences", "2", "Everything that differs from the profile."),
     View("plan", "Plan", "3", "The exact changes an apply would make."),
     View("apply", "Apply", "4", "Make the changes, each one verified afterwards."),
-    View(
-        "backup",
-        "Backup",
-        "5",
-        "Back up app configs and folders to a local or external drive, "
-        "verify them and restore them.",
-        "0.5.0",
-    ),
+    View("backup", "Backup", "5", "Back up app configs and folders, and check the backups."),
     View("logs", "Logs", "6", "What AnniWin11 did, step by step."),
 )
 
@@ -448,6 +442,116 @@ class ApplyView(StateView):
         self.query_one("#apply-progress", Static).update("\n".join(self._lines))
 
 
+# ── Backup ─────────────────────────────────────────────────────────────
+
+
+class BackupView(StateView):
+    def __init__(self, view: View) -> None:
+        super().__init__(view)
+        self._lines: list[str] = []
+
+    def compose(self) -> ComposeResult:
+        yield Static(self.view.title, classes="view-title")
+        yield Card("Destination", id="bk-dest")
+        yield Card("Backups", id="bk-list")
+        yield Button("Back up now", id="backup-button", variant="primary", disabled=True)
+        yield Static(id="bk-progress")
+        yield Static(
+            "[$text-muted]b backs up · v checks the newest backup · "
+            "restore with 'AnniWin11 restore' in a terminal: it lists every file it "
+            "would change and asks first.[/]",
+            classes="notes",
+        )
+
+    def show(self, state: TuiState) -> None:
+        self.query_one("#backup-button", Button).disabled = not state.can_back_up
+        self.query_one("#backup-button", Button).label = (
+            "Backing up …" if state.backing_up else "Back up now"
+        )
+        dest = self.query_one("#bk-dest", Card)
+        listing = self.query_one("#bk-list", Card)
+        if state.profile is None:
+            dest.set_body(waiting_text(state) or "")
+            listing.set_body("")
+            return
+        backup = state.profile.backup
+        if backup is None:
+            dest.set_body(
+                "No \\[backup] section in the profile.\n[$text-muted]Run 'AnniWin11 backup init "
+                "FOLDER' in a terminal (for example E:\\AnniBackup on an external drive) and "
+                "add the lines it prints.[/]"
+            )
+            listing.set_body("")
+            return
+        if state.backup_error is not None:
+            dest.set_body(f"[$warning]{escape(state.backup_error)}[/]")
+            listing.set_body("[$text-muted]Connect the backup drive, then press r.[/]")
+            return
+        if state.backup_destination is None:
+            dest.set_body("[$text-muted]Looking for the backup folder …[/]")
+            listing.set_body("")
+            return
+        destination = state.backup_destination
+        text = escape(str(destination.folder))
+        if destination.moved:
+            text += (
+                f"\n[$warning]On another drive letter[/] [$text-muted](the profile says "
+                f"{escape(backup.destination)}; marker and drive match)[/]"
+            )
+        text += (
+            f"\n[$text-muted]{backup.format} · keeps {backup.keep} · "
+            f"{len(backup.include) + len(backup.include_secrets)} app configs · "
+            f"{len(backup.paths)} own paths[/]"
+        )
+        dest.set_body(text)
+        listing.set_body(self.render_list(state))
+
+    @staticmethod
+    def render_list(state: TuiState) -> str:
+        if not state.backups:
+            return "[$text-muted]No backups yet.[/]"
+        lines = []
+        for info in reversed(state.backups):
+            if info.manifest is None:
+                lines.append(
+                    f"{FAILED}  {escape(info.name)}  [$error]{escape(info.error or '')}[/]"
+                )
+                continue
+            mark = OK if info.manifest.complete else MISSING
+            note = "" if info.manifest.complete else "  [$warning]incomplete[/]"
+            lines.append(
+                f"{mark}  {escape(info.name)}  [$text-muted]{info.manifest.files} files · "
+                f"{format_size(info.manifest.size)} · {info.layout}[/]{note}"
+            )
+        return "\n".join(lines)
+
+    def note(self, text: str) -> None:
+        self._lines.append(text)
+        self.query_one("#bk-progress", Static).update("\n".join(self._lines[-8:]))
+
+    def done(self, result: BackupResult) -> None:
+        manifest = result.manifest
+        self.note(
+            f"{OK} {escape(result.name)}  [$text-muted]{manifest.files} files · "
+            f"{format_size(manifest.size)} · checked[/]"
+        )
+        if manifest.problems:
+            self.note(
+                f"[$warning]{len(manifest.problems)} files could not be read; the backup is "
+                "marked incomplete.[/] [$text-muted]Logs (6) lists them.[/]"
+            )
+        for name in result.removed:
+            self.note(f"[$text-muted]Removed old backup {escape(name)} (keep limit)[/]")
+
+    def verified(self, name: str, result: VerifyResult) -> None:
+        if result.ok:
+            self.note(f"{OK} {escape(name)}: all {result.checked} files match.")
+        else:
+            self.note(f"{FAILED} {escape(name)}: {len(result.problems)} problems")
+            for problem in result.problems[:5]:
+                self.note(f"   [$text-muted]{escape(problem)}[/]")
+
+
 # ── Logs ───────────────────────────────────────────────────────────────
 
 
@@ -493,6 +597,8 @@ def build_view(view: View, windows: "WindowsInfo | None") -> StateView:
         return PlanView(view)
     if view.id == "apply":
         return ApplyView(view)
+    if view.id == "backup":
+        return BackupView(view)
     if view.id == "logs":
         return LogsView(view)
     return ComingSoonView(view)

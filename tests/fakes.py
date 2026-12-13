@@ -19,6 +19,7 @@
 """In-memory stand-ins for the system layer."""
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from anniwin11.system.appx import AppxPackage, RemoveResult
 from anniwin11.system.registry import RegistryData, RegistryError, RegValue
@@ -104,3 +105,25 @@ class FakeRestorePoints:
     def create(self, description: str) -> RestorePointResult:
         self.created.append(description)
         return RestorePointResult(self.ok, self.message)
+
+
+@dataclass
+class FakeDrives:
+    """Drive roots are ordinary folders; each has a volume serial."""
+
+    serials: dict[Path, int] = field(default_factory=dict)
+
+    def roots(self) -> list[Path]:
+        return list(self.serials)
+
+    def split(self, path: Path) -> tuple[Path, Path]:
+        for root in sorted(self.serials, key=lambda r: len(str(r)), reverse=True):
+            try:
+                return root, path.relative_to(root)
+            except ValueError:
+                continue
+        anchor = Path(path.anchor)
+        return anchor, path.relative_to(anchor)
+
+    def serial(self, root: Path) -> int | None:
+        return self.serials.get(root)

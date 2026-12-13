@@ -196,6 +196,53 @@ def debloat_catalog() -> Mapping[str, DebloatDef]:
     return MappingProxyType(found)
 
 
+_ENV_PATH = re.compile(r"^%(USERPROFILE|APPDATA|LOCALAPPDATA)%\\[^%]+$")
+
+
+@dataclass(frozen=True)
+class BackupDef:
+    id: str
+    title: str
+    description: str
+    paths: tuple[str, ...]
+    """Files or folders, starting with %USERPROFILE%, %APPDATA% or %LOCALAPPDATA%."""
+    secret: bool = False
+
+
+@cache
+def backup_catalog() -> Mapping[str, BackupDef]:
+    """Every app config AnniWin11 can back up, by id, in file order."""
+    found: dict[str, BackupDef] = {}
+    for position, entry in enumerate(_read("backup.toml").get("config", []), start=1):
+        where = f"backup.toml config {position}"
+        config_id = _text(entry, "id", where)
+        where = f"backup.toml {config_id}"
+        if not _SETTING_ID.match(config_id):
+            raise CatalogError(f"{where}: id must look like 'app.what'")
+        if config_id in found:
+            raise CatalogError(f"{where}: duplicate id")
+        paths = entry.get("paths")
+        if not isinstance(paths, list) or not paths:
+            raise CatalogError(f"{where}: 'paths' must be a non-empty list")
+        for path in paths:
+            if not isinstance(path, str) or not _ENV_PATH.match(path):
+                raise CatalogError(
+                    f"{where}: path {path!r} must start with %USERPROFILE%, %APPDATA% "
+                    "or %LOCALAPPDATA%"
+                )
+        secret = entry.get("secret", False)
+        if not isinstance(secret, bool):
+            raise CatalogError(f"{where}: 'secret' must be true or false")
+        found[config_id] = BackupDef(
+            id=config_id,
+            title=_text(entry, "title", where),
+            description=_text(entry, "description", where),
+            paths=tuple(paths),
+            secret=secret,
+        )
+    return MappingProxyType(found)
+
+
 def conflicts(setting_ids: list[str] | tuple[str, ...]) -> list[tuple[str, str]]:
     """Pairs of settings that write the same registry value differently."""
     catalog = settings_catalog()

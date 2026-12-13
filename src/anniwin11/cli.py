@@ -37,7 +37,11 @@ from rich.markup import escape
 from rich.text import Text
 
 from . import APP_NAME, __version__, output
-from .catalog import debloat_catalog, settings_catalog
+from .backup import BackupError
+from .backup.destination import Destination, init_destination, resolve
+from .backup.restore import RestoreState, apply_restore, plan_restore
+from .backup.store import BackupReader, list_backups, make_backup, verify_backup
+from .catalog import backup_catalog, debloat_catalog, settings_catalog
 from .engine import Engine
 from .models import Action, ActionResult, Plan
 from .profile import Profile, ProfileError, default_profile_path, load_profile, render_profile
@@ -45,6 +49,7 @@ from .providers.apps import AppsProvider
 from .providers.debloat import DebloatProvider
 from .providers.settings import SettingsProvider
 from .system.appx import AppxError, WindowsAppx
+from .system.drives import Drives, WindowsDrives
 from .system.powershell import PowerShellError
 from .system.registry import RegistryError, WindowsRegistry
 from .system.restore_point import WindowsRestorePoints
@@ -58,12 +63,6 @@ EXIT_DIFFERENCES = 1
 EXIT_USAGE = 2
 EXIT_ERROR = 3
 EXIT_INTERRUPTED = 130
-
-#: Subcommands on the roadmap: name -> (help text, release that adds it).
-PLANNED: dict[str, tuple[str, str]] = {
-    "backup": ("back up app configs and folders", "0.5.0"),
-    "restore": ("restore a backup", "0.5.0"),
-}
 
 
 class CommandError(Exception):
@@ -124,10 +123,40 @@ def build_parser() -> argparse.ArgumentParser:
     catalog = commands.add_parser(
         "catalog", help="list the settings and removable apps a profile can use"
     )
-    catalog.add_argument("area", nargs="?", choices=("settings", "debloat"), help="only one area")
+    catalog.add_argument(
+        "area", nargs="?", choices=("settings", "debloat", "backup"), help="only one area"
+    )
 
-    for name, (text, release) in PLANNED.items():
-        commands.add_parser(name, help=f"{text} (coming in {release})")
+    # 'backup' alone makes a backup; its subcommands manage the destination.
+    # Their -p is stored separately: argparse would reset a shared one.
+    backup_profile = argparse.ArgumentParser(add_help=False)
+    backup_profile.add_argument(
+        "-p", "--profile", dest="sub_profile", type=Path, metavar="FILE", help="profile to use"
+    )
+    backup = commands.add_parser(
+        "backup", parents=[profile_option], help="back up app configs and folders"
+    )
+    backup_commands = backup.add_subparsers(dest="backup_command", metavar="ACTION")
+    backup_commands.add_parser("run", parents=[backup_profile], help="make a backup (default)")
+    init = backup_commands.add_parser("init", help="prepare a folder (e.g. on a drive) for backups")
+    init.add_argument("folder", type=Path, help="new or empty folder, like E:\\AnniBackup")
+    init.add_argument(
+        "--adopt", action="store_true", help="accept a prepared folder copied to another drive"
+    )
+    backup_commands.add_parser("list", parents=[backup_profile], help="list the backups")
+    verify = backup_commands.add_parser(
+        "verify", parents=[backup_profile], help="check a backup against its checksums"
+    )
+    verify.add_argument("name", nargs="?", help="backup to check (default: the newest)")
+
+    restore = commands.add_parser(
+        "restore", parents=[profile_option], help="restore a backup onto this PC"
+    )
+    restore.add_argument("name", nargs="?", help="backup name or path (default: the newest)")
+    restore.add_argument(
+        "--only", action="append", default=[], metavar="ID", help="restore only this entry"
+    )
+    restore.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
     return parser
 
 
@@ -144,6 +173,10 @@ def build_engine() -> Engine:
         elevated=is_admin(),
         restore_points=WindowsRestorePoints(),
     )
+
+
+def build_drives() -> Drives:
+    return WindowsDrives()
 
 
 def make_console(*, stderr: bool = False) -> Console:
@@ -296,7 +329,161 @@ def cmd_catalog(args: argparse.Namespace, console: Console) -> int:
             for app in debloat_catalog().values()
         ]
         output.catalog_table(console, "Removable apps  [debloat] remove = [...]", rows)
+        console.print()
+    if args.area in (None, "backup"):
+        rows = [
+            (
+                entry.id,
+                what(entry.title, entry.description),
+                "secret" if entry.secret else "low",
+                "include_secrets" if entry.secret else "",
+            )
+            for entry in backup_catalog().values()
+        ]
+        output.catalog_table(console, "App configs  [backup] include = [...]", rows)
     return EXIT_OK
+
+
+# ── backup and restore ──────────────────────────────────────────────────
+
+
+def _backup_profile(args: argparse.Namespace) -> tuple[Profile, Destination]:
+    path = getattr(args, "sub_profile", None) or args.profile or default_profile_path()
+    profile = load_profile(path)
+    if profile.backup is None:
+        raise CommandError(
+            f"{path} has no [backup] section. Run 'AnniWin11 backup init FOLDER' to prepare "
+            "a backup folder; it prints the lines to add."
+        )
+    destination = resolve(profile.backup, build_drives())
+    return profile, destination
+
+
+def _show_destination(console: Console, profile: Profile, destination: Destination) -> None:
+    output.profile_header(console, profile)
+    console.print(f"[muted]Backups[/muted]  {escape(str(destination.folder))}")
+    if destination.moved and profile.backup is not None:
+        console.print(
+            f"[warning]Found on another drive letter[/warning] [muted](the profile says "
+            f"{escape(profile.backup.destination)}; the marker and drive match).[/muted]"
+        )
+    console.print()
+
+
+def cmd_backup(args: argparse.Namespace, console: Console) -> int:
+    action = args.backup_command or "run"
+    if action == "init":
+        return _backup_init(args, console)
+    profile, destination = _backup_profile(args)
+    assert profile.backup is not None
+    if action == "list":
+        return _backup_list(console, profile, destination)
+    if action == "verify":
+        return _backup_verify(args, console, profile, destination)
+
+    _show_destination(console, profile, destination)
+    with console.status("Backing up …") as status:
+
+        def progress(done: int, total: int, what: str) -> None:
+            status.update(f"Backing up {done}/{total} [muted]{escape(what)}[/muted]")
+
+        result = make_backup(
+            profile.backup, destination, computer=platform.node(), progress=progress
+        )
+    output.backup_done(console, result)
+    return EXIT_OK if result.manifest.complete else EXIT_DIFFERENCES
+
+
+def _backup_init(args: argparse.Namespace, console: Console) -> int:
+    prepared = init_destination(args.folder, build_drives(), adopt=args.adopt)
+    if prepared.created:
+        console.print(f"[ok]Prepared[/ok] {escape(str(prepared.folder))}", soft_wrap=True)
+    else:
+        console.print(
+            f"[muted]Already prepared:[/muted] {escape(str(prepared.folder))}", soft_wrap=True
+        )
+    console.print("\nAdd this to your profile (or update the \\[backup] section there):\n")
+    console.print(
+        escape(
+            "[backup]\n"
+            f'destination = "{str(prepared.folder).replace(chr(92), chr(92) * 2)}"\n'
+            f'id = "{prepared.marker.id}"\n'
+            "include = [\"git.config\"]   # 'AnniWin11 catalog backup' lists more\n"
+            "paths = []                 # your own files and folders"
+        ),
+        highlight=False,
+        soft_wrap=True,
+    )
+    console.print(
+        "\n[muted]Backups go only to this folder, on this drive, whatever letter it has.[/muted]"
+    )
+    return EXIT_OK
+
+
+def _backup_list(console: Console, profile: Profile, destination: Destination) -> int:
+    _show_destination(console, profile, destination)
+    backups = list_backups(destination.folder, destination.marker.id)
+    output.backup_listing(console, backups)
+    return EXIT_OK
+
+
+def _pick(destination: Destination, name: str | None) -> Path:
+    if name and (Path(name).is_absolute() or "\\" in name or "/" in name):
+        return Path(name)
+    backups = [b for b in list_backups(destination.folder, destination.marker.id) if b.manifest]
+    if not backups:
+        raise CommandError(f"There are no backups in {destination.folder} yet.")
+    if name is None:
+        return backups[-1].path
+    for info in backups:
+        if info.name == name:
+            return info.path
+    raise CommandError(f"No backup named {name}. 'AnniWin11 backup list' shows them.")
+
+
+def _backup_verify(
+    args: argparse.Namespace, console: Console, profile: Profile, destination: Destination
+) -> int:
+    _show_destination(console, profile, destination)
+    path = _pick(destination, args.name)
+    with console.status(f"Checking {path.name} …"):
+        result = verify_backup(path)
+    output.verify_done(console, path.name, result)
+    return EXIT_OK if result.ok else EXIT_DIFFERENCES
+
+
+def cmd_restore(args: argparse.Namespace, console: Console) -> int:
+    name: str | None = args.name
+    if name and Path(name).exists() and (Path(name).is_absolute() or "\\" in name or "/" in name):
+        path = Path(name)  # a backup folder or zip given directly
+        console.print(f"[muted]Backup[/muted]  {escape(str(path))}\n")
+    else:
+        profile, destination = _backup_profile(args)
+        _show_destination(console, profile, destination)
+        path = _pick(destination, name)
+
+    with BackupReader(path) as reader:
+        with console.status("Comparing the backup with this PC …"):
+            items = plan_restore(reader, args.only)
+        output.restore_plan(console, path.name, reader.manifest, items)
+        todo = [item for item in items if item.state is not RestoreState.SAME]
+        if not todo:
+            return EXIT_OK
+        console.print()
+        if not args.yes:
+            if not sys.stdin.isatty():
+                raise CommandError("not asking without a terminal; add --yes to restore anyway")
+            if not _ask(console, f"Restore {len(todo)} file(s)?"):
+                console.print("[muted]Nothing changed.[/muted]")
+                return EXIT_OK
+        with console.status("Restoring …") as status:
+
+            def progress(done: int, total: int, what: str) -> None:
+                status.update(f"Restoring {done}/{total} [muted]{escape(what)}[/muted]")
+
+            result = apply_restore(reader, items, progress=progress)
+    output.restore_done(console, result)
+    return EXIT_OK if result.ok else EXIT_DIFFERENCES
 
 
 COMMANDS = {
@@ -305,6 +492,8 @@ COMMANDS = {
     "status": cmd_status,
     "plan": cmd_plan,
     "apply": cmd_apply,
+    "backup": cmd_backup,
+    "restore": cmd_restore,
 }
 
 
@@ -316,14 +505,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command in (None, "tui"):
         return run_tui(getattr(args, "profile", None))
 
-    if args.command in PLANNED:
-        _, release = PLANNED[args.command]
-        print(
-            f"{APP_NAME} {args.command}: not available yet, planned for {release}. See ROADMAP.md.",
-            file=sys.stderr,
-        )
-        return EXIT_USAGE
-
     console = make_console()
     try:
         return COMMANDS[args.command](args, console)
@@ -334,6 +515,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         AppxError,
         RegistryError,
         PowerShellError,
+        BackupError,
     ) as error:
         log.error("%s", error)
         make_console(stderr=True).print(

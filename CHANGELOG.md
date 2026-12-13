@@ -7,7 +7,43 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Versions before 0.1.0 of this rewrite (the PowerShell suite, v0.1 to
 v0.8) are retired and live only in git history.
 
-## [0.4.0] - Unreleased
+## [0.5.0] - Unreleased
+
+Backup and restore.
+
+### Added
+
+- `[backup]` in the profile: app configs from a shipped catalog
+  (`include`, 8 entries: git, SSH config, VS Code, Windows Terminal,
+  PowerShell profiles, winget, ...), entries holding keys or tokens only
+  through `include_secrets`, and your own files and folders (`paths`).
+- `AnniWin11 backup init FOLDER`: prepares a backup folder with a marker
+  (random id + volume serial number) and prints the profile lines.
+- Destination safety: a backup only goes to a folder whose marker matches
+  the profile, on the volume it was prepared on. The same folder is found
+  under another drive letter; two matches, a copied folder or no match
+  stop before anything is written. `--adopt` accepts a deliberately
+  moved folder. Empty card readers never pop up "insert a disk".
+- `AnniWin11 backup`: dated backups as a plain folder or one ZIP64 .zip
+  (`format`), with a SHA-256 per file in `manifest.json`. Written under a
+  `.partial` name, read back and checked, then renamed. Unreadable files
+  mark a backup incomplete (exit code 1) instead of failing it.
+- `keep` (default 5): older backups are removed only after a new
+  complete one exists, and only ones carrying this folder's id.
+- `AnniWin11 backup list` and `backup verify [NAME]`.
+- `AnniWin11 restore [NAME | PATH] [--only ID] [--yes]`: lists every file
+  (missing, different, identical), asks once, checks each copy against
+  the manifest before it replaces anything, and keeps a differing file as
+  `<name>.anniwin11-old`.
+- `AnniWin11 catalog backup`.
+- TUI Backup view: destination, backups, `b` to back up, `v` to verify.
+
+### Removed
+
+- The "planned for a later release" placeholders for commands and profile
+  sections: every planned command and section now exists.
+
+## [0.4.0] - 2026-12-13
 
 The terminal interface works: everything the command line does, in views.
 

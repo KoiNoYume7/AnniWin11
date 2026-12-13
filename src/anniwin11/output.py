@@ -28,6 +28,9 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
+from .backup.manifest import Manifest
+from .backup.restore import RestoreItem, RestoreResult, RestoreState
+from .backup.store import BackupInfo, BackupResult, VerifyResult
 from .models import Action, ActionResult, ApplyOutcome, Plan, Report, Restart, Risk, Status
 from .profile import Profile
 
@@ -227,3 +230,121 @@ def catalog_table(console: Console, title: str, rows: list[tuple[str, str, str, 
         risk_style = "warning" if risk != Risk.LOW.value else "muted"
         table.add_row(escape(entry_id), what, f"[{risk_style}]{risk}[/{risk_style}]", notes)
     console.print(table)
+
+
+# ── backup and restore ──────────────────────────────────────────────────
+
+
+def format_size(size: int) -> str:
+    """812 B, 4.2 MiB, 80.0 GiB."""
+    value = float(size)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if value < 1024 or unit == "GiB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} GiB"  # pragma: no cover
+
+
+def _missing_roots(manifest: Manifest) -> list[str]:
+    return [
+        root.template
+        for entry in manifest.entries
+        for root in entry.roots
+        if root.kind == "missing"
+    ]
+
+
+def backup_done(console: Console, result: BackupResult) -> None:
+    manifest = result.manifest
+    console.print(
+        f"[ok]✓[/ok] {escape(result.path.name)}  [muted]{manifest.files} files · "
+        f"{format_size(manifest.size)} · {manifest.layout} · checked · "
+        f"{result.seconds:.1f} s[/muted]"
+    )
+    missing = _missing_roots(manifest)
+    if missing:
+        console.print(f"[muted]Not on this PC, skipped: {escape(', '.join(missing))}[/muted]")
+    if manifest.problems:
+        console.print(f"[warning]{len(manifest.problems)} files could not be read:[/warning]")
+        for problem in manifest.problems[:10]:
+            console.print(f"  {FAIL_MARK} [muted]{escape(problem)}[/muted]")
+        console.print(
+            "[muted]The backup is kept but marked incomplete; older backups were not "
+            "removed.[/muted]"
+        )
+    for name in result.removed:
+        console.print(f"[muted]Removed old backup {escape(name)} (keep limit)[/muted]")
+
+
+def backup_listing(console: Console, backups: list[BackupInfo]) -> None:
+    if not backups:
+        console.print("[muted]No backups yet. 'AnniWin11 backup' makes one.[/muted]")
+        return
+    table = Table.grid(padding=(0, 2))
+    for _ in range(5):
+        table.add_column()
+    for info in reversed(backups):
+        if info.manifest is None:
+            table.add_row(
+                FAIL_MARK, escape(info.name), "", "", f"[error]{escape(info.error or '')}[/error]"
+            )
+            continue
+        state = OK_MARK if info.manifest.complete else MISSING_MARK
+        note = "" if info.manifest.complete else "[warning]incomplete[/warning]"
+        table.add_row(
+            state,
+            escape(info.name),
+            f"[muted]{info.manifest.files} files[/muted]",
+            f"[muted]{format_size(info.manifest.size)} · {info.layout}[/muted]",
+            note,
+        )
+    console.print(table)
+
+
+def verify_done(console: Console, name: str, result: VerifyResult) -> None:
+    if result.ok:
+        console.print(f"[ok]✓ {escape(name)}: all {result.checked} files match.[/ok]")
+        return
+    console.print(f"[error]{escape(name)}: {len(result.problems)} problems[/error]")
+    for problem in result.problems[:20]:
+        console.print(f"  {FAIL_MARK} [muted]{escape(problem)}[/muted]")
+
+
+def restore_plan(console: Console, name: str, manifest: Manifest, items: list[RestoreItem]) -> None:
+    console.print(
+        f"[heading]{escape(name)}[/heading]  [muted]from {escape(manifest.computer)}, "
+        f"{escape(manifest.created)}[/muted]"
+    )
+    if not manifest.complete:
+        console.print("[warning]This backup is incomplete: some files could not be read.[/warning]")
+    new = [item for item in items if item.state is RestoreState.NEW]
+    differs = [item for item in items if item.state is RestoreState.DIFFERS]
+    same = len(items) - len(new) - len(differs)
+    console.print(
+        f"[muted]{len(items)} files: {len(new)} missing here, {len(differs)} different, "
+        f"{same} already identical[/muted]"
+    )
+    if not new and not differs:
+        console.print("[ok]Nothing to restore: this PC already has every file.[/ok]")
+        return
+    for item in new:
+        console.print(f"  [ok]+[/ok] {escape(str(item.target))}")
+    for item in differs:
+        console.print(
+            f"  [warning]~[/warning] {escape(str(item.target))}  "
+            "[muted]current kept as .anniwin11-old[/muted]"
+        )
+
+
+def restore_done(console: Console, result: RestoreResult) -> None:
+    console.print()
+    style = "ok" if result.ok else "warning"
+    console.print(f"[{style}]{len(result.restored)} files restored and checked.[/{style}]")
+    if result.kept_old:
+        console.print(
+            f"[muted]{len(result.kept_old)} previous "
+            f"{'version' if len(result.kept_old) == 1 else 'versions'} kept next to "
+            "the restored files as *.anniwin11-old.[/muted]"
+        )
+    for target, message in result.failed:
+        console.print(f"  {FAIL_MARK} {escape(str(target))}  [muted]{escape(message)}[/muted]")

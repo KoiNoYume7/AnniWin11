@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from ..backup.destination import Destination
+from ..backup.store import BackupInfo
 from ..models import Action, Plan, Report
 from ..profile import Profile
 
@@ -42,10 +44,23 @@ class TuiState:
     """None until the engine exists (after the first check)."""
     skipped: tuple[Action, ...] = field(default_factory=tuple)
     """Plan actions apply would skip for lack of administrator rights."""
+    backup_destination: Destination | None = None
+    backup_error: str | None = None
+    backups: tuple[BackupInfo, ...] = ()
+    backing_up: bool = False
 
     @property
     def busy(self) -> bool:
-        return self.checking or self.applying
+        return self.checking or self.applying or self.backing_up
+
+    @property
+    def can_back_up(self) -> bool:
+        return (
+            not self.busy
+            and self.profile is not None
+            and self.profile.backup is not None
+            and self.backup_destination is not None
+        )
 
     @property
     def can_apply(self) -> bool:
