@@ -7,9 +7,10 @@ Windows settings you prefer, the bloat you never want to see, the configs
 you back up. It compares the PC to that profile and closes the gap, on a
 fresh install or any day after.
 
-> **Status: 0.3.0, pre-alpha.** Apps, Windows settings and debloat work
-> end to end: capture them into a profile, see what differs, fix it.
-> Backups follow; see the [roadmap](ROADMAP.md).
+> **Status: 0.4.0, pre-alpha.** Apps, Windows settings and debloat work
+> end to end, from the command line or the terminal interface: capture
+> them into a profile, see what differs, fix it. Backups follow; see the
+> [roadmap](ROADMAP.md).
 
 ## What it does
 
@@ -54,7 +55,7 @@ The profile format is described in [docs/profile.md](docs/profile.md).
 ## Usage
 
 ```
-AnniWin11                        open the terminal interface
+AnniWin11 [tui] [-p FILE]        open the terminal interface
 AnniWin11 capture [-o FILE] [--name NAME] [--force]
 AnniWin11 status  [-p FILE] [--all]
 AnniWin11 plan    [-p FILE]
@@ -89,11 +90,30 @@ skipped and listed, everything else still runs.
 | Key | Action |
 |---|---|
 | `1` to `6` | Switch view |
+| `r` | Check the PC against the profile again (also re-reads the profile) |
+| `a` | Apply the plan (Plan and Apply views; asks first) |
+| `t` | Differences: also show what is in sync |
 | `F2` | Next colour palette |
 | `F3` | Reload palette files from disk |
 | `F4` | Show every colour of the current palette |
 | `ctrl+p` | Command palette |
 | `ctrl+q` | Quit |
+
+## Terminal interface
+
+`AnniWin11` without a command opens it and checks the PC right away, in
+the background (read-only: winget, registry, Store apps).
+
+| View | Shows |
+|---|---|
+| Overview | The profile, a status line per area, whether the terminal is elevated |
+| Differences | What is missing, not applied or still installed; apps not in the profile |
+| Plan | Every change `apply` would make, marked admin / risk / restart |
+| Apply | One button: confirm in a dialog, then live progress and the verified result |
+| Logs | What AnniWin11 is doing, as it happens |
+
+The confirm dialog has Cancel focused, so Enter alone never applies.
+AnniWin11 refuses to quit while changes are being applied.
 
 ## Colour palettes
 

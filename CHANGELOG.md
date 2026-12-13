@@ -7,7 +7,30 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Versions before 0.1.0 of this rewrite (the PowerShell suite, v0.1 to
 v0.8) are retired and live only in git history.
 
-## [0.3.0] - Unreleased
+## [0.4.0] - Unreleased
+
+The terminal interface works: everything the command line does, in views.
+
+### Added
+
+- The interface checks the PC against the profile as soon as it opens,
+  in the background; `r` checks again and re-reads the profile.
+- Overview: the profile, a status line per area (apps, settings, debloat),
+  whether the terminal is elevated.
+- Differences: what is missing, not applied or still installed, and apps
+  not in the profile; `t` also shows what is in sync.
+- Plan: every change with its admin, risk and restart marks, plus notes
+  on skipped admin changes and the restore point.
+- Apply: confirm in a dialog (Cancel focused, so Enter never applies),
+  restore point first for medium-risk plans (asks if that fails), live
+  progress, verified result, restart hint. Quitting is refused while
+  changes are applied.
+- Logs: this session's log lines as they happen.
+- `AnniWin11 tui -p FILE` opens the interface on any profile.
+- Profile and system problems (no profile, invalid profile, winget
+  missing) show in the views instead of stopping the interface.
+
+## [0.3.0] - 2026-12-13
 
 Windows settings and debloat, on the same engine as apps.
 

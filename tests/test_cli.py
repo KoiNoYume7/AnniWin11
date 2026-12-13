@@ -79,7 +79,7 @@ def test_planned_commands_say_when_they_arrive(
 @pytest.mark.parametrize("argv", [[], ["tui"]])
 def test_no_command_opens_tui(argv: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
     opened: list[bool] = []
-    monkeypatch.setattr(cli, "run_tui", lambda: opened.append(True) or 0)
+    monkeypatch.setattr(cli, "run_tui", lambda profile=None: opened.append(True) or 0)
     assert cli.main(argv) == 0
     assert opened == [True]
 
@@ -375,3 +375,10 @@ def test_apply_reports_admin_skips(
     assert "1 of 2 done and verified" in out
     assert "1 skipped" in out
     assert "Restart Explorer" in out
+
+
+def test_tui_takes_a_profile(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    opened: list[Path | None] = []
+    monkeypatch.setattr(cli, "run_tui", lambda profile=None: opened.append(profile) or 0)
+    assert cli.main(["tui", "-p", str(tmp_path / "p.toml")]) == 0
+    assert opened == [tmp_path / "p.toml"]

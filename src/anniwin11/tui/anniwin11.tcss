@@ -130,3 +130,54 @@ Screen {
 .coming-soon .card-body {
     color: $text-muted;
 }
+
+.hint {
+    color: $text-muted;
+    padding-bottom: 1;
+}
+
+.notes {
+    padding-top: 1;
+}
+
+#apply-button {
+    margin: 1 0;
+}
+
+#log {
+    height: 1fr;
+    min-height: 10;
+    background: $surface;
+    border: none;
+}
+
+/* ── Dialog ──────────────────────────────────────────── */
+
+ConfirmDialog {
+    align: center middle;
+    background: $background 60%;
+}
+
+#dialog {
+    width: 64;
+    height: auto;
+    padding: 1 2;
+    background: $surface;
+    border: tall $primary;
+}
+
+#dialog-title {
+    color: $primary;
+    text-style: bold;
+    padding-bottom: 1;
+}
+
+#dialog-buttons {
+    height: auto;
+    padding-top: 1;
+    align-horizontal: right;
+}
+
+#dialog-buttons Button {
+    margin-left: 2;
+}

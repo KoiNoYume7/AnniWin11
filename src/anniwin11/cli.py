@@ -89,7 +89,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
-    commands.add_parser("tui", help="open the terminal interface (default)")
+    commands.add_parser(
+        "tui", parents=[profile_option], help="open the terminal interface (default)"
+    )
 
     capture = commands.add_parser("capture", help="write a profile from this PC")
     capture.add_argument(
@@ -148,10 +150,10 @@ def make_console(*, stderr: bool = False) -> Console:
     return palette_console(stderr=stderr)
 
 
-def run_tui() -> int:
+def run_tui(profile: Path | None = None) -> int:
     from .tui.app import AnniWin11App
 
-    AnniWin11App().run()
+    AnniWin11App(profile_path=profile, engine_factory=build_engine).run()
     return EXIT_OK
 
 
@@ -312,7 +314,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     log.debug("%s %s, command=%s, log=%s", APP_NAME, __version__, args.command, log_file)
 
     if args.command in (None, "tui"):
-        return run_tui()
+        return run_tui(getattr(args, "profile", None))
 
     if args.command in PLANNED:
         _, release = PLANNED[args.command]

@@ -21,22 +21,46 @@
 A top bar, a navigation list on the left and one view at a time on the
 right. Colours come only from the active Anni palette (see ``anni.tui``),
 so ``F2`` restyles the whole interface.
+
+Checking and applying run in worker threads; their results come back to
+the interface thread and every view renders the shared :class:`TuiState`.
 """
 
+import logging
+from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
 from typing import Any, ClassVar
 
 from anni.tui import AnniApp
-from textual import on
+from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal
+from textual.markup import escape
 from textual.theme import Theme
-from textual.widgets import ContentSwitcher, Footer, OptionList, Static
+from textual.widgets import Button, ContentSwitcher, Footer, OptionList, Static
 from textual.widgets.option_list import Option
 
 from .. import APP_NAME, __version__
+from ..engine import Engine
+from ..models import Action, ActionResult, ApplyOutcome, Plan, Report
+from ..profile import Profile, ProfileError, default_profile_path, load_profile
+from ..system.restore_point import RestorePointResult
 from ..system.windows import WindowsInfo, detect
-from .views import VIEWS, build_view
+from .dialogs import ConfirmDialog
+from .state import TuiState
+from .views import VIEWS, ApplyView, DifferencesView, LogForwarder, LogsView, StateView, build_view
+
+log = logging.getLogger(__name__)
+
+EngineFactory = Callable[[], Engine]
+
+
+def _default_engine() -> Engine:
+    from ..cli import build_engine
+
+    return build_engine()
 
 
 class AnniWin11App(AnniApp):
@@ -47,11 +71,27 @@ class AnniWin11App(AnniApp):
     BINDINGS: ClassVar[list[BindingType]] = [
         *AnniApp.BINDINGS,
         *(Binding(view.key, f"show_view('{view.id}')", view.title, show=False) for view in VIEWS),
+        Binding("r", "check", "Check again"),
+        Binding("a", "apply", "Apply"),
+        Binding("t", "toggle_in_sync", "In sync"),
     ]
 
-    def __init__(self, *, windows: WindowsInfo | None = None, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *,
+        windows: WindowsInfo | None = None,
+        profile_path: Path | None = None,
+        engine_factory: EngineFactory | None = None,
+        check_on_start: bool = True,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
         self.windows = windows if windows is not None else detect()
+        self.state = TuiState(profile_path=profile_path or default_profile_path())
+        self._engine_factory = engine_factory or _default_engine
+        self._engine: Engine | None = None
+        self._check_on_start = check_on_start
+        self._log_handler: LogForwarder | None = None
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="topbar"):
@@ -65,7 +105,7 @@ class AnniWin11App(AnniApp):
             )
             with ContentSwitcher(initial=VIEWS[0].id, id="views"):
                 for view in VIEWS:
-                    yield build_view(view, self)
+                    yield build_view(view, self.windows)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -75,6 +115,20 @@ class AnniWin11App(AnniApp):
         nav = self.query_one("#nav", OptionList)
         nav.highlighted = 0
         nav.focus()
+
+        self._log_handler = LogForwarder(self.query_one(LogsView))
+        package_log = logging.getLogger("anniwin11")
+        package_log.addHandler(self._log_handler)
+        if package_log.getEffectiveLevel() > logging.INFO:
+            package_log.setLevel(logging.INFO)  # logging not set up (tests, embedding)
+
+        self._render_state()
+        if self._check_on_start:
+            self.action_check()
+
+    def on_unmount(self) -> None:
+        if self._log_handler is not None:
+            logging.getLogger("anniwin11").removeHandler(self._log_handler)
 
     # ── navigation ──────────────────────────────────────────────────────
 
@@ -88,11 +142,225 @@ class AnniWin11App(AnniApp):
         index = nav.get_option_index(view_id)
         if nav.highlighted != index:
             nav.highlighted = index
+        self.refresh_bindings()
 
     @on(OptionList.OptionHighlighted, "#nav")
     def _nav_moved(self, event: OptionList.OptionHighlighted) -> None:
         if event.option.id is not None:
             self.query_one("#views", ContentSwitcher).current = event.option.id
+            self.refresh_bindings()
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """Show each key only where it does something."""
+        if action == "check":
+            return not self.state.busy
+        if action == "apply":
+            if self.current_view not in ("plan", "apply"):
+                return False
+            return True if self.state.can_apply else None  # None: shown, disabled
+        if action == "toggle_in_sync":
+            return self.current_view == "differences"
+        return True
+
+    # ── state ───────────────────────────────────────────────────────────
+
+    def _render_state(self) -> None:
+        for view in self.query(StateView):
+            view.show(self.state)
+        self.refresh_bindings()
+
+    def _engine_now(self) -> Engine:
+        if self._engine is None:
+            self._engine = self._engine_factory()
+        return self._engine
+
+    # ── checking ────────────────────────────────────────────────────────
+
+    def action_check(self) -> None:
+        if self.state.busy:
+            return
+        self.state.checking = True
+        self._render_state()
+        self._check_worker()
+
+    @work(thread=True, exclusive=True, group="check", exit_on_error=False)
+    def _check_worker(self) -> None:
+        path = self.state.profile_path
+        if not path.exists():
+            self.call_from_thread(self._checked, None, None, None, None, missing=True)
+            return
+        try:
+            profile = load_profile(path)
+        except ProfileError as error:
+            self.call_from_thread(self._checked, None, None, None, str(error))
+            return
+        try:
+            engine = self._engine_now()
+            log.info("checking this PC against %s", path)
+            report = engine.inspect(profile)
+            plan = engine.plan(profile, report)
+        except Exception as error:  # system problems: show them, keep running
+            log.exception("check failed")
+            self.call_from_thread(self._checked, profile, None, None, f"Could not check: {error}")
+            return
+        self.call_from_thread(self._checked, profile, report, plan, None)
+
+    def _checked(
+        self,
+        profile: Profile | None,
+        report: Report | None,
+        plan: Plan | None,
+        error: str | None,
+        *,
+        missing: bool = False,
+    ) -> None:
+        state = self.state
+        state.checking = False
+        state.profile = profile
+        state.profile_missing = missing
+        state.error = error
+        state.report = report
+        state.plan = plan
+        state.checked_at = datetime.now() if report is not None else None
+        if self._engine is not None:
+            state.elevated = self._engine.elevated
+            state.skipped = self._engine.skipped_for_admin(plan) if plan else ()
+        if report is not None and plan is not None:
+            log.info(
+                "check done: %d differences, %d changes planned", len(report.missing), len(plan)
+            )
+        self._render_state()
+
+    # ── applying ────────────────────────────────────────────────────────
+
+    def action_apply(self) -> None:
+        state = self.state
+        if not state.can_apply or state.plan is None:
+            return
+        count = len(state.plan)
+        lines = [f"AnniWin11 will make {count} {'change' if count == 1 else 'changes'} to this PC."]
+        if state.skipped:
+            lines.append(
+                f"[$warning]{len(state.skipped)} will be skipped: "
+                "they need administrator rights.[/]"
+            )
+        if state.plan.risky:
+            lines.append("A system restore point is made first.")
+        lines.append(
+            "[$text-muted]Every change is checked afterwards. This cannot be undone here.[/]"
+        )
+        self.push_screen(
+            ConfirmDialog("Apply the plan?", "\n".join(lines), yes=f"Apply {count}"),
+            self._apply_confirmed,
+        )
+
+    @on(Button.Pressed, "#apply-button")
+    def _apply_button(self) -> None:
+        self.action_apply()
+
+    def _apply_confirmed(self, yes: bool | None) -> None:
+        if not yes or not self.state.can_apply or self.state.plan is None:
+            return
+        self.state.applying = True
+        self._render_state()
+        self.action_show_view("apply")
+        apply_view = self.query_one(ApplyView)
+        apply_view.begin()
+        if self.state.plan.risky:
+            apply_view.note("[$text-muted]Creating a system restore point …[/]")
+            self._restore_point_worker()
+        else:
+            self._apply_worker()
+
+    @work(thread=True, exclusive=True, group="apply", exit_on_error=False)
+    def _restore_point_worker(self) -> None:
+        try:
+            result = self._engine_now().create_restore_point()
+        except Exception as error:
+            log.exception("restore point failed")
+            result = RestorePointResult(False, str(error))
+        self.call_from_thread(self._restore_point_done, result)
+
+    def _restore_point_done(self, result: RestorePointResult) -> None:
+        apply_view = self.query_one(ApplyView)
+        if result.ok:
+            apply_view.note(f"[$success]✓[/] [$text-muted]{escape(result.message)}[/]")
+            self._apply_worker()
+            return
+        apply_view.note(f"[$warning]Could not create a restore point:[/] {escape(result.message)}")
+        self.push_screen(
+            ConfirmDialog(
+                "Continue without a restore point?",
+                "Medium-risk changes are planned and no restore point could be made.\n"
+                f"[$text-muted]{escape(result.message)}[/]",
+                yes="Continue",
+            ),
+            self._continue_without_restore_point,
+        )
+
+    def _continue_without_restore_point(self, yes: bool | None) -> None:
+        if yes:
+            self._apply_worker()
+            return
+        self.query_one(ApplyView).note("[$text-muted]Nothing changed.[/]")
+        self.state.applying = False
+        self._render_state()
+
+    @work(thread=True, exclusive=True, group="apply", exit_on_error=False)
+    def _apply_worker(self) -> None:
+        state = self.state
+        assert state.profile is not None and state.plan is not None
+        profile, plan = state.profile, state.plan
+        apply_view = self.query_one(ApplyView)
+
+        def progress(index: int, action: Action, result: ActionResult | None) -> None:
+            if result is None:
+                self.call_from_thread(apply_view.started, index, len(plan), action)
+            else:
+                self.call_from_thread(apply_view.finished, result)
+
+        try:
+            engine = self._engine_now()
+            outcome = engine.apply(profile, plan, progress)
+            next_plan = engine.plan(profile, outcome.report)
+        except Exception as error:
+            log.exception("apply failed")
+            self.call_from_thread(self._apply_failed, str(error))
+            return
+        self.call_from_thread(self._applied, outcome, next_plan)
+
+    def _applied(self, outcome: ApplyOutcome, next_plan: Plan) -> None:
+        self.query_one(ApplyView).summary(outcome)
+        state = self.state
+        state.applying = False
+        state.report = outcome.report
+        state.plan = next_plan
+        state.checked_at = datetime.now()
+        if self._engine is not None:
+            state.skipped = self._engine.skipped_for_admin(next_plan)
+        self._render_state()
+
+    def _apply_failed(self, message: str) -> None:
+        self.query_one(ApplyView).note(f"[$error]Apply stopped:[/] {escape(message)}")
+        self.state.applying = False
+        self._render_state()
+        self.action_check()
+
+    # ── other keys ──────────────────────────────────────────────────────
+
+    def action_toggle_in_sync(self) -> None:
+        view = self.query_one(DifferencesView)
+        view.show_all = not view.show_all
+        view.show(self.state)
+
+    async def action_quit(self) -> None:
+        if self.state.applying:
+            self.notify(
+                "Changes are being applied. AnniWin11 closes once every one is checked.",
+                severity="warning",
+            )
+            return
+        await super().action_quit()
 
     # ── top bar ─────────────────────────────────────────────────────────
 

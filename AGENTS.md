@@ -8,8 +8,8 @@ A Python tool that describes how a Windows 11 PC should look (a TOML
 profile) and closes the gap: capture, status, apply, backup / restore.
 Rewritten from scratch in December 2026; the old PowerShell suite is gone
 from the tree and lives only in git history. Design: `docs/ARCHITECTURE.md`.
-Milestones: `ROADMAP.md`. Current version: 0.3.0 (apps via winget, Windows
-settings via the registry, debloat via AppX). Profile format: `docs/profile.md`.
+Milestones: `ROADMAP.md`. Current version: 0.4.0 (apps via winget, Windows
+settings via the registry, debloat via AppX; working TUI). Profile format: `docs/profile.md`.
 
 ## Layout
 
@@ -25,7 +25,8 @@ src/anniwin11/
                       settings.toml (tweaks), debloat.toml (removable apps)
     system/           the ONLY code that touches Windows: winget, registry,
                       appx + restore_point (via powershell.py), windows
-    tui/              Textual app, views, anniwin11.tcss
+    tui/              Textual app (workers: check, restore point, apply),
+                      state.py (TuiState), views.py, dialogs.py, anniwin11.tcss
 tests/                pytest; conftest isolates %APPDATA% / %LOCALAPPDATA%;
                       fakes.py has FakeWinget, FakeRegistry, FakeAppx,
                       FakeRestorePoints, used instead of the real ones
@@ -74,6 +75,11 @@ from the action's own result alone.
 - Catalog entries are data checked by `tests/test_catalog.py`: titles
   capitalised, descriptions end with a full stop, two settings may share
   a registry value only if listed as a known conflict.
+- TUI views never call the engine: the app runs it in thread workers,
+  stores results in `TuiState` and calls `show(state)` on every view.
+  Tests pass `engine_factory=` with fakes; never let a TUI test build
+  the real engine.
+- Don't name a widget method `_render`: it overrides Textual's own.
 - Admin-only actions (HKLM settings) are skipped, not failed, in a
   non-elevated process; the engine marks them `skipped`.
 

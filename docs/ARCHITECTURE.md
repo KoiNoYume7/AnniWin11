@@ -93,6 +93,10 @@ src/anniwin11/
         restore_point.py   Checkpoint-Computer
         windows.py         version detection, elevation check
     tui/               Textual app, views, stylesheet
+        app.py             state + workers (check, restore point, apply)
+        state.py           TuiState, what every view renders
+        views.py           Overview, Differences, Plan, Apply, Logs
+        dialogs.py         confirm dialog
 tests/                 pytest; fakes for every system interface
 ```
 
